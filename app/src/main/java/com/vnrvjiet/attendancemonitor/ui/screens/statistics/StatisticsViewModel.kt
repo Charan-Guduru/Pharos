@@ -158,18 +158,20 @@ class StatisticsViewModel(application: Application) : AndroidViewModel(applicati
                     // For today, only count future classes
                     val endMinutes = TimeUtils.parseTimeToMinutes(entry.endTime)
                     if (!isToday || endMinutes > currentMinutes) {
-                        val subject = subjects.find { it.id == entry.subjectId }
-                        if (subject?.isAttendanceSubject == true) {
-                            val units = calculateAttendanceUnits(entry)
-                            predictedConducted += units
-                            
-                            if (isLeaveDay) {
-                                // Explicitly selected leave date
-                                totalClassesMissed += units
-                                dayClassesMissed += units
-                            } else {
-                                // Normal future day (assumed present)
-                                predictedAttended += units
+                        if (entry.isAttendanceTracked) {
+                            val subject = subjects.find { it.id == entry.subjectId }
+                            if (subject?.isAttendanceSubject == true) {
+                                val units = calculateAttendanceUnits(entry)
+                                predictedConducted += units
+                                
+                                if (isLeaveDay) {
+                                    // Explicitly selected leave date
+                                    totalClassesMissed += units
+                                    dayClassesMissed += units
+                                } else {
+                                    // Normal future day (assumed present)
+                                    predictedAttended += units
+                                }
                             }
                         }
                     }

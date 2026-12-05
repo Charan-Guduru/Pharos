@@ -13,8 +13,8 @@ android {
         applicationId = "com.vnrvjiet.attendancemonitor"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.0.9"
+        versionCode = 10
+        versionName = "1.0.10"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         
@@ -86,6 +86,12 @@ dependencies {
     
     // Security
     implementation(libs.androidx.security.crypto)
+
+    // ML Kit for Text Recognition
+    implementation(libs.mlkit.text.recognition)
+    
+    // Coroutines Play Services integration
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.7.3")
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)

@@ -191,14 +191,14 @@ fun HistoryItemCard(item: HistoryItem) {
                     modifier = Modifier
                         .fillMaxHeight()
                         .width(4.dp)
-                        .background(Color(item.subject.color), RoundedCornerShape(2.dp))
+                        .background(item.subject?.color?.let { Color(it) } ?: MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(2.dp))
                 )
                 
                 Spacer(modifier = Modifier.width(12.dp))
                 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = item.subject.subjectName,
+                        text = item.subject?.subjectName ?: item.entry.customName ?: "Unknown Event",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,

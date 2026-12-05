@@ -36,7 +36,7 @@ data class WeeklyDayGroup(
 
 data class DashboardItem(
     val entry: TimetableEntryEntity,
-    val subject: SubjectEntity,
+    val subject: SubjectEntity?,
     val attendanceRecord: AttendanceRecordEntity? = null,
     val remoteAttendance: EduPrimeAttendanceEntity? = null
 )
@@ -89,20 +89,20 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
             val mappingMap = mappings.associate { it.subjectCode to it.subjectName }
             
-            val allDashboardItems = allEntries.mapNotNull { entry ->
-                subjects.find { it.id == entry.subjectId }?.let { subject ->
-                    val record = if (entry.dayOfWeek == selectedDay) {
-                        records.find { it.timetableEntryId == entry.id }
-                    } else null
-                    
-                    val remote = remoteData.find { it.subjectCode == subject.subjectCode }
-                    
-                    val mappedSubject = subject.copy(
-                        subjectName = mappingMap[subject.subjectCode] ?: subject.subjectName
-                    )
-                    
-                    DashboardItem(entry, mappedSubject, record, remote)
-                }
+            val allDashboardItems = allEntries.map { entry ->
+                val subject = if (entry.subjectId != null) subjects.find { it.id == entry.subjectId } else null
+                
+                val record = if (entry.dayOfWeek == selectedDay) {
+                    records.find { it.timetableEntryId == entry.id }
+                } else null
+                
+                val remote = if (subject != null) remoteData.find { it.subjectCode == subject.subjectCode } else null
+                
+                val mappedSubject = subject?.copy(
+                    subjectName = mappingMap[subject.subjectCode] ?: subject.subjectName
+                )
+                
+                DashboardItem(entry, mappedSubject, record, remote)
             }
 
             val filteredItems = allDashboardItems.filter { it.entry.dayOfWeek == selectedDay }
@@ -186,9 +186,14 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             val selectedDay = _selectedDay.value
             val date = getMidnightForDay(selectedDay)
             val allTimetableEntries = timetableRepo.getAllTimetableEntries().first()
+            val subjects = subjectRepo.getAllSubjects().first()
             val todayEntries = allTimetableEntries.filter { it.dayOfWeek == selectedDay }
             
             todayEntries.forEach { entry ->
+                // Skip untracked entries securely using the double-condition
+                val subject = if (entry.subjectId != null) subjects.find { it.id == entry.subjectId } else null
+                if (!entry.isAttendanceTracked || subject?.isAttendanceSubject != true) return@forEach
+                
                 val existing = attendanceRepo.getRecordForEntryAndDate(entry.id, date)
                 if (existing != null) {
                     attendanceRepo.updateRecord(existing.copy(

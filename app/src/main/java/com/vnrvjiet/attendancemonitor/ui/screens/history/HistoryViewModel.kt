@@ -27,7 +27,7 @@ data class HistoryUiState(
 data class HistoryItem(
     val record: AttendanceRecordEntity,
     val entry: TimetableEntryEntity,
-    val subject: SubjectEntity,
+    val subject: SubjectEntity?,
     val formattedDate: String
 )
 
@@ -64,9 +64,9 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
             
             val items = records.mapNotNull { record ->
                 val entry = timetable.find { it.id == record.timetableEntryId }
-                val subject = subjects.find { it.id == entry?.subjectId }
-                if (entry != null && subject != null) {
-                    val mappedName = mappingMap[subject.subjectCode] ?: subject.subjectName
+                if (entry != null) {
+                    val subject = if (entry.subjectId != null) subjects.find { it.id == entry.subjectId } else null
+                    val mappedName = if (subject != null) mappingMap[subject.subjectCode] ?: subject.subjectName else entry.customName ?: "Unknown Event"
                     
                     // Apply Search
                     if (query.isNotEmpty() && !mappedName.contains(query, ignoreCase = true)) {
@@ -78,7 +78,7 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                         return@mapNotNull null
                     }
 
-                    val mappedSubject = subject.copy(subjectName = mappedName)
+                    val mappedSubject = subject?.copy(subjectName = mappedName)
                     HistoryItem(
                         record = record,
                         entry = entry,

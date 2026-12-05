@@ -491,13 +491,16 @@ fun MultiDatePickerDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onClear) {
+            TextButton(
+                onClick = onClear,
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
+            ) {
                 Text("Clear All")
             }
         },
-        shape = RoundedCornerShape(28.dp),
+        shape = RoundedCornerShape(24.dp),
         containerColor = MaterialTheme.colorScheme.surface,
-        tonalElevation = 6.dp
+        tonalElevation = 2.dp
     )
 }
 
@@ -509,7 +512,7 @@ fun CalendarGrid(
 ) {
     val daysInMonth = month.getActualMaximum(Calendar.DAY_OF_MONTH)
     val firstDayOfMonth = (month.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, 1) }
-    // Sunday-first: Sunday=0, Monday=1...
+    // Sunday-first: Calendar.SUNDAY is 1, Calendar.MONDAY is 2...
     val startOffset = firstDayOfMonth.get(Calendar.DAY_OF_WEEK) - 1
     
     val todayCal = Calendar.getInstance().apply {
@@ -522,7 +525,7 @@ fun CalendarGrid(
 
     val weekDays = listOf("S", "M", "T", "W", "T", "F", "S")
     
-    Column {
+    Column(modifier = Modifier.fillMaxWidth()) {
         Row(modifier = Modifier.fillMaxWidth()) {
             weekDays.forEach { day ->
                 Text(
@@ -530,7 +533,7 @@ fun CalendarGrid(
                     modifier = Modifier.weight(1f),
                     textAlign = TextAlign.Center,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                    color = if (day == "S") MaterialTheme.colorScheme.error.copy(alpha = 0.7f) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -540,7 +543,10 @@ fun CalendarGrid(
         
         val totalCells = (startOffset + daysInMonth + 6) / 7 * 7
         for (i in 0 until totalCells step 7) {
-            Row(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
                 for (j in 0 until 7) {
                     val dayIndex = i + j
                     val dayNum = dayIndex - startOffset + 1
@@ -563,30 +569,26 @@ fun CalendarGrid(
                             modifier = Modifier
                                 .weight(1f)
                                 .aspectRatio(1f)
-                                .padding(2.dp)
+                                .padding(1.dp)
                                 .clip(CircleShape)
                                 .background(
                                     when {
                                         isSelected -> MaterialTheme.colorScheme.primary
-                                        isToday -> MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
+                                        isToday && !isSelected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
                                         else -> Color.Transparent
                                     }
-                                )
-                                .then(
-                                    if (isToday && !isSelected) {
-                                        Modifier.border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), CircleShape)
-                                    } else Modifier
                                 )
                                 .clickable(enabled = !isPast) { onDateToggled(dateMillis) },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = dayNum.toString(),
-                                style = MaterialTheme.typography.bodySmall,
+                                style = MaterialTheme.typography.bodyMedium,
                                 color = when {
                                     isSelected -> MaterialTheme.colorScheme.onPrimary
                                     isPast -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
-                                    isSunday && !isSelected -> MaterialTheme.colorScheme.error
+                                    isToday -> MaterialTheme.colorScheme.primary
+                                    isSunday -> MaterialTheme.colorScheme.error
                                     else -> MaterialTheme.colorScheme.onSurface
                                 },
                                 fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Normal

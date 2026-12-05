@@ -82,6 +82,9 @@ class BackupRepository(
                 return Result.failure(Exception("Unknown backup version: ${backup.version}"))
             }
             
+            // Set flag to suppress spam notifications
+            settingsRepo.isRestoringBackup = true
+            
             database.withTransaction {
                 // Clear existing data
                 attendanceDao.clearAllRecords()
@@ -159,8 +162,11 @@ class BackupRepository(
                 settingsRepo.setMismatchAlerts(backup.settings.mismatchAlerts)
                 settingsRepo.setTheme(backup.settings.theme)
             }
+            // Clear flag
+            settingsRepo.isRestoringBackup = false
             Result.success(Unit)
         } catch (e: Exception) {
+            settingsRepo.isRestoringBackup = false
             Result.failure(e)
         }
     }

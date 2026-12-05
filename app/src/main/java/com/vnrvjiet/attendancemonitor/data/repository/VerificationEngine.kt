@@ -9,6 +9,7 @@ import com.vnrvjiet.attendancemonitor.util.NotificationHelper
 
 class VerificationEngine(private val db: AppDatabase, private val context: Context) {
     private val TAG = "VerificationEngine"
+    private val settingsRepo = SettingsRepository.getInstance(context)
 
     suspend fun run() {
         Log.d(TAG, "Starting verification engine")
@@ -36,8 +37,15 @@ class VerificationEngine(private val db: AppDatabase, private val context: Conte
             )
         }
 
+        // Filter tracked records robustly using the double-condition
+        val trackedRecords = localRecords.filter { record -> 
+            val entry = timetable.find { it.id == record.timetableEntryId }
+            val subject = subjects.find { it.id == entry?.subjectId }
+            entry?.isAttendanceTracked == true && subject?.isAttendanceSubject == true
+        }
+
         val (_, updatedRecords) = comparisonRepo.compare(
-            localRecords = localRecords, 
+            localRecords = trackedRecords, 
             timetable = timetable, 
             subjects = subjects, 
             eduPrimeData = remoteRecords,
@@ -59,14 +67,17 @@ class VerificationEngine(private val db: AppDatabase, private val context: Conte
                     val subjectCode = timetableToSubjectCode[new.timetableEntryId] ?: "UNKNOWN"
                     val subjectName = mappingMap[subjectCode] ?: subjectCode
                     
-                    when {
-                        old.verificationState == VerificationState.PENDING && new.verificationState == VerificationState.VERIFIED -> {
-                            notificationRepo.addNotification("Attendance Verified", "Your attendance for $subjectName has been verified.", "VERIFIED")
-                            NotificationHelper.showNotification(context, "Attendance Verified", "Your attendance for $subjectName has been verified.", new.id.toInt())
-                        }
-                        old.verificationState == VerificationState.PENDING && new.verificationState == VerificationState.MISMATCH -> {
-                            notificationRepo.addNotification("Attendance Mismatch", "Your attendance for $subjectName differs from EduPrime.", "MISMATCH")
-                            NotificationHelper.showNotification(context, "Attendance Mismatch", "Your attendance for $subjectName differs from EduPrime.", new.id.toInt())
+                    // Only push UI notifications if we are NOT in the middle of a massive backup restore.
+                    if (!settingsRepo.isRestoringBackup) {
+                        when {
+                            old.verificationState == VerificationState.PENDING && new.verificationState == VerificationState.VERIFIED -> {
+                                notificationRepo.addNotification("Attendance Verified", "Your attendance for $subjectName has been verified.", "VERIFIED")
+                                NotificationHelper.showNotification(context, "Attendance Verified", "Your attendance for $subjectName has been verified.", new.id.toInt())
+                            }
+                            old.verificationState == VerificationState.PENDING && new.verificationState == VerificationState.MISMATCH -> {
+                                notificationRepo.addNotification("Attendance Mismatch", "Your attendance for $subjectName differs from EduPrime.", "MISMATCH")
+                                NotificationHelper.showNotification(context, "Attendance Mismatch", "Your attendance for $subjectName differs from EduPrime.", new.id.toInt())
+                            }
                         }
                     }
                 }

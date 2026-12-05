@@ -48,7 +48,11 @@ class AttendanceComparisonRepository {
         val budgets = eduPrimeData.associateBy { it.subjectCode }
         
         // Group and sort records per subject
-        val subjectRecords = localRecords.groupBy { timetableInfo[it.timetableEntryId]?.first ?: "UNKNOWN" }
+        // IMPORTANT Phase 3 Rule: Exclude untracked timetable entries from verification to prevent null crashes
+        val subjectRecords = localRecords.filter { record -> 
+            val entry = timetable.find { it.id == record.timetableEntryId }
+            entry?.isAttendanceTracked == true
+        }.groupBy { timetableInfo[it.timetableEntryId]?.first ?: "UNKNOWN" }
 
         subjectRecords.forEach { (code, records) ->
             if (code == "UNKNOWN") {
@@ -93,17 +97,19 @@ class AttendanceComparisonRepository {
                 val endTimeStr = timetableInfo[record.timetableEntryId]?.second ?: ""
                 val recordEndMillis = record.date + (TimeUtils.parseTimeToMinutes(endTimeStr) * 60 * 1000L)
 
+                val expectedPortalConducted = if (isAfterSnapshot) {
+                    basePortalConducted + (localPos - countBeforeSnapshot)
+                } else {
+                    basePortalConducted - (countBeforeSnapshot - localPos)
+                }
+
                 val newState: Pair<VerificationState, String> = when {
                     // Rule 1: Temporal Guard (Cannot verify if sync happened before/during class)
                     recordEndMillis >= lastSyncedAt -> VerificationState.PENDING to "Class ends after the last portal sync."
                     
-                    // Rule 2: Portal Reach (Cannot verify if portal hasn't published this many classes yet)
-                    remote.conductedClasses < (if (isAfterSnapshot) {
-                        basePortalConducted + (localPos - countBeforeSnapshot)
-                    } else {
-                        // For historical records, we assume chronological mapping up to the snapshot
-                        basePortalConducted - (countBeforeSnapshot - localPos)
-                    }) -> VerificationState.PENDING to "EduPrime has not reflected this class yet."
+                    // Rule 2: Portal Reach
+                    // If the portal's total conducted classes haven't reached this index, we cannot verify anything.
+                    remote.conductedClasses < expectedPortalConducted -> VerificationState.PENDING to "EduPrime has not reflected this class yet."
                     
                     // Rule 3: Attendance Comparison
                     else -> {
@@ -144,7 +150,7 @@ class AttendanceComparisonRepository {
                                 VerificationState.PENDING to "EduPrime has not reflected this class yet."
                             }
                         } else {
-                            // Historical Total Logic (Fall back to total counts for records before the snapshot)
+                            // Historical Logic (Records BEFORE the snapshot)
                             val localPresentCount = sorted.take(localPos).count { it.status in ATTENDANCE_SEEKING_STATUSES }
                             val expectsAttendance = record.status in ATTENDANCE_SEEKING_STATUSES
                             
@@ -152,13 +158,13 @@ class AttendanceComparisonRepository {
                                 if (remote.attendedClasses >= localPresentCount) {
                                     VerificationState.VERIFIED to "Historical total matches."
                                 } else {
-                                    VerificationState.MISMATCH to "Historical total mismatch."
+                                    VerificationState.MISMATCH to "EduPrime did not record the expected attendance for this class."
                                 }
                             } else {
                                 if (remote.attendedClasses <= localPresentCount) {
-                                    VerificationState.VERIFIED to "Historical total matches."
+                                    VerificationState.VERIFIED to "EduPrime did not record attendance, matching your record."
                                 } else {
-                                    VerificationState.MISMATCH to "Historical total mismatch."
+                                    VerificationState.MISMATCH to "Portal attendance increased unexpectedly."
                                 }
                             }
                         }

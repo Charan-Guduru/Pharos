@@ -10,6 +10,7 @@ class RoomTimetableRepository(private val timetableDao: TimetableDao) {
     fun getAllTimetableEntries(): Flow<List<TimetableEntryEntity>> = timetableDao.getAllTimetableEntries()
 
     suspend fun insertTimetableEntry(entry: TimetableEntryEntity): Long = timetableDao.insertTimetableEntry(entry)
+    suspend fun insertTimetableEntries(entries: List<TimetableEntryEntity>) = timetableDao.insertTimetableEntries(entries)
     suspend fun updateTimetableEntry(entry: TimetableEntryEntity) = timetableDao.updateTimetableEntry(entry)
     suspend fun deleteTimetableEntry(entry: TimetableEntryEntity) = timetableDao.deleteTimetableEntry(entry)
 }

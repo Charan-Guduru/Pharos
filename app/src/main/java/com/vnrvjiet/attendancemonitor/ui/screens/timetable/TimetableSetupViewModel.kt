@@ -8,6 +8,10 @@ import com.vnrvjiet.attendancemonitor.data.local.entity.SubjectEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.TimetableEntryEntity
 import com.vnrvjiet.attendancemonitor.data.repository.RoomSubjectRepository
 import com.vnrvjiet.attendancemonitor.data.repository.RoomTimetableRepository
+import com.google.gson.Gson
+import com.google.gson.JsonParser
+import com.vnrvjiet.attendancemonitor.data.model.BackupData
+import com.vnrvjiet.attendancemonitor.data.model.TimetableReferenceData
 import com.vnrvjiet.attendancemonitor.data.repository.SubjectMappingRepository
 import com.vnrvjiet.attendancemonitor.util.TimeUtils
 import kotlinx.coroutines.flow.*
@@ -23,7 +27,8 @@ data class TimetableSetupUiState(
 
 data class TimetableItemModel(
     val entry: TimetableEntryEntity,
-    val subjectName: String
+    val subjectName: String,
+    val subjectCode: String?
 )
 
 data class SubjectDisplayModel(
@@ -37,9 +42,14 @@ class TimetableSetupViewModel(application: Application) : AndroidViewModel(appli
     private val subjectRepo = RoomSubjectRepository(db.subjectDao())
     private val mappingRepo = SubjectMappingRepository(db.subjectMappingDao())
 
+    private val gson = Gson()
+
     private val _currentDay = MutableStateFlow(1)
     private val _isSaving = MutableStateFlow(false)
     private val _isComplete = MutableStateFlow(false)
+    private val _importError = MutableStateFlow<String?>(null)
+    
+    val importError = _importError.asStateFlow()
 
     val uiState: StateFlow<TimetableSetupUiState> = combine(
         mappingRepo.allMappings,
@@ -62,12 +72,18 @@ class TimetableSetupViewModel(application: Application) : AndroidViewModel(appli
         val dayEntries = allEntries.filter { it.dayOfWeek == day }
             .sortedBy { TimeUtils.parseTimeToMinutes(it.startTime) }
             .map { entry ->
-                val subject = subjects.find { it.id == entry.subjectId }
-                val name = if (subject != null) {
-                    mappingMap[subject.subjectCode] ?: subject.subjectName
-                } else "Unknown"
+                var code: String? = null
+                val name = if (entry.subjectId != null) {
+                    val subject = subjects.find { it.id == entry.subjectId }
+                    if (subject != null) {
+                        code = subject.subjectCode
+                        mappingMap[subject.subjectCode] ?: subject.subjectName
+                    } else "Unknown Subject"
+                } else {
+                    entry.customName ?: "Unknown Event"
+                }
                 
-                TimetableItemModel(entry, name)
+                TimetableItemModel(entry, name, code)
             }
         
         TimetableSetupUiState(
@@ -87,41 +103,86 @@ class TimetableSetupViewModel(application: Application) : AndroidViewModel(appli
         _currentDay.value = day
     }
 
-    fun addEntry(startTime: String, endTime: String, subjectCode: String, faculty: String = "", room: String = "", isAttendance: Boolean = true) {
+    fun addEntry(startTime: String, endTime: String, subjectCode: String?, customName: String?, isAttendance: Boolean) {
         viewModelScope.launch {
+            if (subjectCode.isNullOrBlank() && customName.isNullOrBlank()) return@launch
+            
             val allEntries = timetableRepo.getAllTimetableEntries().first()
             val dayEntries = allEntries.filter { it.dayOfWeek == _currentDay.value }
             
-            // Basic duplicate check
             if (dayEntries.any { it.startTime == startTime && it.endTime == endTime }) {
                 return@launch
             }
             
-            // First, find or create SubjectEntity
-            val subjects = subjectRepo.getAllSubjects().first()
-            var subject = subjects.find { it.subjectCode == subjectCode }
+            var subjectIdToSave: Long? = null
             
-            if (subject == null) {
-                val newSubject = SubjectEntity(
-                    subjectCode = subjectCode,
-                    subjectName = subjectCode, // Placeholder, usually name is in mapping
-                    facultyName = faculty,
-                    roomNumber = room,
-                    color = 0xFF2196F3.toInt(),
-                    isAttendanceSubject = isAttendance
-                )
-                subjectRepo.insertSubject(newSubject)
-                subject = subjectRepo.getAllSubjects().first().find { it.subjectCode == subjectCode }
+            if (!subjectCode.isNullOrBlank()) {
+                val subjects = subjectRepo.getAllSubjects().first()
+                var subject = subjects.find { it.subjectCode == subjectCode }
+                
+                if (subject == null) {
+                    val newSubject = SubjectEntity(
+                        subjectCode = subjectCode,
+                        subjectName = subjectCode,
+                        facultyName = "",
+                        roomNumber = "",
+                        color = 0xFF2196F3.toInt(),
+                        isAttendanceSubject = true
+                    )
+                    subjectRepo.insertSubject(newSubject)
+                    subject = subjectRepo.getAllSubjects().first().find { it.subjectCode == subjectCode }
+                }
+                subjectIdToSave = subject?.id
             }
 
-            if (subject != null) {
-                val entry = TimetableEntryEntity(
-                    dayOfWeek = _currentDay.value,
+            val entry = TimetableEntryEntity(
+                dayOfWeek = _currentDay.value,
+                startTime = startTime,
+                endTime = endTime,
+                subjectId = subjectIdToSave,
+                customName = if (subjectIdToSave == null) customName else null,
+                isAttendanceTracked = isAttendance
+            )
+            timetableRepo.insertTimetableEntry(entry)
+        }
+    }
+
+    fun updateEntry(entryId: Long, startTime: String, endTime: String, subjectCode: String?, customName: String?, isAttendance: Boolean) {
+        viewModelScope.launch {
+            if (subjectCode.isNullOrBlank() && customName.isNullOrBlank()) return@launch
+            
+            var subjectIdToSave: Long? = null
+            
+            if (!subjectCode.isNullOrBlank()) {
+                val subjects = subjectRepo.getAllSubjects().first()
+                var subject = subjects.find { it.subjectCode == subjectCode }
+                
+                if (subject == null) {
+                    val newSubject = SubjectEntity(
+                        subjectCode = subjectCode,
+                        subjectName = subjectCode,
+                        facultyName = "",
+                        roomNumber = "",
+                        color = 0xFF2196F3.toInt(),
+                        isAttendanceSubject = true
+                    )
+                    subjectRepo.insertSubject(newSubject)
+                    subject = subjectRepo.getAllSubjects().first().find { it.subjectCode == subjectCode }
+                }
+                subjectIdToSave = subject?.id
+            }
+
+            val allEntries = timetableRepo.getAllTimetableEntries().first()
+            val existing = allEntries.find { it.id == entryId }
+            if (existing != null) {
+                val updated = existing.copy(
                     startTime = startTime,
                     endTime = endTime,
-                    subjectId = subject.id
+                    subjectId = subjectIdToSave,
+                    customName = if (subjectIdToSave == null) customName else null,
+                    isAttendanceTracked = isAttendance
                 )
-                timetableRepo.insertTimetableEntry(entry)
+                timetableRepo.updateTimetableEntry(updated)
             }
         }
     }
@@ -144,6 +205,107 @@ class TimetableSetupViewModel(application: Application) : AndroidViewModel(appli
             mondayEntries.forEach { entry ->
                 timetableRepo.insertTimetableEntry(entry.copy(id = 0, dayOfWeek = _currentDay.value))
             }
+        }
+    }
+
+    fun clearImportError() {
+        _importError.value = null
+    }
+
+    fun importTimetableJson(jsonString: String) {
+        viewModelScope.launch {
+            try {
+                // Determine format
+                val jsonObject = JsonParser.parseString(jsonString).asJsonObject
+                
+                if (jsonObject.has("portableTimetable") && jsonObject.has("settings")) {
+                    // Format A: Normal Backup
+                    val backup = gson.fromJson(jsonString, BackupData::class.java)
+                    importPortableTimetable(
+                        timetable = backup.portableTimetable ?: emptyList(), 
+                        mappings = backup.subjectMappings
+                    )
+                } else if (jsonObject.has("portableTimetable") && jsonObject.has("format")) {
+                    // Format B: Timetable Reference JSON
+                    val refData = gson.fromJson(jsonString, TimetableReferenceData::class.java)
+                    importPortableTimetable(
+                        timetable = refData.portableTimetable, 
+                        mappings = refData.subjectMappings ?: emptyList()
+                    )
+                } else {
+                    _importError.value = "Invalid JSON format."
+                }
+            } catch (e: Exception) {
+                _importError.value = "Failed to parse JSON: ${e.message}"
+            }
+        }
+    }
+
+    private suspend fun importPortableTimetable(
+        timetable: List<com.vnrvjiet.attendancemonitor.data.model.PortableTimetableEntry>, 
+        mappings: List<com.vnrvjiet.attendancemonitor.data.local.entity.SubjectMappingEntity>
+    ) {
+        if (timetable.isEmpty()) {
+            _importError.value = "Timetable JSON contains no entries."
+            return
+        }
+
+        // Import mappings
+        if (mappings.isNotEmpty()) {
+            mappingRepo.saveMappings(mappings)
+        }
+
+        val existingSubjects = subjectRepo.getAllSubjects().first().toMutableList()
+        val existingEntries = timetableRepo.getAllTimetableEntries().first()
+        val newEntities = mutableListOf<TimetableEntryEntity>()
+
+        for (pt in timetable) {
+            // Duplicate Check
+            if (existingEntries.any { it.dayOfWeek == pt.dayOfWeek && it.startTime == pt.startTime && it.endTime == pt.endTime }) {
+                continue // Skip overlapping entries additively
+            }
+
+            var subjectId: Long? = null
+            var customName: String? = null
+            var isTracked = true
+
+            if (pt.subjectCode.equals("UNKNOWN", ignoreCase = true) || pt.subjectCode.isEmpty()) {
+                // Schedule-only entry mapping fallback from JSON
+                customName = pt.subjectName.ifEmpty { "Event" }
+                isTracked = false
+            } else {
+                // Find or implicitly create Subject
+                var subject = existingSubjects.find { it.subjectCode == pt.subjectCode }
+                if (subject == null) {
+                    val newSubject = SubjectEntity(
+                        subjectCode = pt.subjectCode,
+                        subjectName = pt.subjectName,
+                        facultyName = "",
+                        roomNumber = "",
+                        color = 0xFF2196F3.toInt(),
+                        isAttendanceSubject = true
+                    )
+                    subjectId = subjectRepo.insertSubject(newSubject)
+                    existingSubjects.add(newSubject.copy(id = subjectId))
+                } else {
+                    subjectId = subject.id
+                }
+            }
+
+            newEntities.add(
+                TimetableEntryEntity(
+                    dayOfWeek = pt.dayOfWeek,
+                    startTime = pt.startTime,
+                    endTime = pt.endTime,
+                    subjectId = subjectId,
+                    customName = customName,
+                    isAttendanceTracked = isTracked
+                )
+            )
+        }
+        
+        if (newEntities.isNotEmpty()) {
+            timetableRepo.insertTimetableEntries(newEntities)
         }
     }
 

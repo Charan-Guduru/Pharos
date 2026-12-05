@@ -44,6 +44,11 @@ class SettingsRepository private constructor(context: Context) {
 
     private val _hasUnviewedChanges = MutableStateFlow(prefs.getBoolean("has_unviewed_changes", false))
     val hasUnviewedChanges: StateFlow<Boolean> = _hasUnviewedChanges.asStateFlow()
+    
+    // Non-Flow flag. This is transient and only true DURING the execution block of a backup restore.
+    var isRestoringBackup: Boolean
+        get() = prefs.getBoolean("is_restoring_backup", false)
+        set(value) = prefs.edit().putBoolean("is_restoring_backup", value).apply()
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { sharedPrefs, key ->
         when (key) {

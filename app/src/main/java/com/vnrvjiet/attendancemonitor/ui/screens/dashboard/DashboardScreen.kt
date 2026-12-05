@@ -127,7 +127,7 @@ fun LazyListScope.dailyTabContent(
 
     val nextEntryId = if (isTodaySelected) {
         val attendanceRequiredClasses = uiState.timetable
-            .filter { it.subject.isAttendanceSubject }
+            .filter { it.entry.isAttendanceTracked && it.subject?.isAttendanceSubject == true }
             .sortedBy { TimeUtils.parseTimeToMinutes(it.entry.startTime) }
         
         val runningClass = attendanceRequiredClasses.find { 
@@ -255,13 +255,17 @@ fun LazyListScope.dailyTabContent(
             isNow = currentMinutes in startMinutes until endMinutes
         }
 
+        val isAttendanceRequired = item.entry.isAttendanceTracked && item.subject?.isAttendanceSubject == true
+        val title = item.subject?.subjectName ?: item.entry.customName ?: "Unknown Event"
+        val accentColor = item.subject?.color?.let { Color(it) } ?: MaterialTheme.colorScheme.surfaceVariant
+
         AttendanceCard(
-            subject = item.subject.subjectName,
+            subject = title,
             time = item.entry.startTime,
-            isAttendancePeriod = item.subject.isAttendanceSubject,
+            isAttendancePeriod = isAttendanceRequired,
             isNow = isNow,
             isNext = item.entry.id == nextEntryId,
-            accentColor = Color(item.subject.color),
+            accentColor = accentColor,
             currentStatus = item.attendanceRecord?.status,
             onStatusSelected = { status ->
                 viewModel.recordAttendance(item.entry.id, status)
@@ -379,13 +383,13 @@ fun WeeklyTimetableCard(item: DashboardItem) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = item.subject.subjectName,
+                    text = item.subject?.subjectName ?: item.entry.customName ?: "Unknown Event",
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
             }
-            if (item.subject.isAttendanceSubject) {
+            if (item.entry.isAttendanceTracked && item.subject?.isAttendanceSubject == true) {
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f),
                     shape = RoundedCornerShape(8.dp)

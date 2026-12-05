@@ -23,5 +23,7 @@ data class TimetableEntryEntity(
     val dayOfWeek: Int, // 1 (Mon) to 6 (Sat)
     val startTime: String,
     val endTime: String,
-    val subjectId: Long
+    val subjectId: Long?,
+    val customName: String? = null,
+    val isAttendanceTracked: Boolean = true
 )
