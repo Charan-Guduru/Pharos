@@ -21,10 +21,10 @@ Pharos solves the problem of unreliable attendance tracking by bridging the gap 
 *   **Non-Destructive**: Purely hypothetical calculations that never modify your actual database records.
 
 ### Intelligent Synchronization
-*   **Smart Sync**: Automatically refreshes data when the app moves to the foreground or on startup (15-minute throttled cooldown).
-*   **Background Sync**: Periodic background updates using Android WorkManager.
-*   **Connectivity Recovery**: Detects when internet is restored and triggers a sync check to ensure data freshness.
-*   **Long-Gap Recovery**: Reliable catch-up logic even if the app hasn't been opened for weeks.
+*   **Smart Sync**: Startup, foreground return, and validated reconnects check the latest manual, foreground, or worker success. Automatic sync skips when that success is no more than 15 minutes old. Manual sync can still refresh on demand.
+*   **Background Sync**: Android WorkManager schedules hourly checks, subject to Android's network and battery restrictions. Transient failures get up to three attempts per periodic run with exponential backoff. The first temporary failure is silent, and a subsequent success clears outdated sync failure alerts.
+*   **Offline Cache**: Failed or unrecognized portal responses leave the last valid cumulative attendance and successful sync times intact. Overlapping triggers share one sync coordinator.
+*   **Daily Comparison**: Sync Status clears the previous comparison at local day rollover, including offline, and uses the last valid cache as the new baseline. **Attendance Changes** compares two portal readings. It cannot date individual changes across an offline gap. Dismissing a comparison preserves the separate verification snapshot and attendance history.
 
 ### Statistics & Analysis
 *   **Overall Summary**: Real-time percentage tracking with "Safe Leave" and "Classes Needed" calculations.
@@ -121,6 +121,12 @@ The APK will be generated at: `app/build/outputs/apk/debug/app-debug.apk`
 
 ## Version History
 
+### Unreleased Development Notes
+
+*   **Phase A.1**: Unified sync coordination, corrected the automatic sync timestamp, and protected cached attendance against invalid portal responses.
+*   **Phase A.2**: Added background network validation, bounded retries, actionable deduplicated alerts, and privacy-safe `PharosSync` diagnostics.
+*   **Phase A.3**: Added local-calendar rollover and an independent daily comparison baseline, with recovery from the last valid cache.
+
 *   **v1.0.8**: Added detailed attendance verification history and resolved `PRESENT` false-verification edge cases.
 *   **v1.0.7**: Calendar UI polish, Sunday-first ordering, and refined multi-date UX.
 *   **v1.0.6**: Flexible multi-date selection for Leave Forecast.
@@ -131,8 +137,9 @@ The APK will be generated at: `app/build/outputs/apk/debug/app-debug.apk`
 *   **v1.0.1**: Critical verification correctness fix (Snapshot-Anchored Delta).
 
 ## Current Status
-*   **Current Version**: 1.0.8
-*   **Version Code**: 8
+*   **Current source version**: `1.0.10` (`versionCode = 10`) in `app/build.gradle.kts`. About displays the version from that build configuration.
+*   **Release versioning**: Update the Gradle version name and increment the version code together when preparing a release candidate. The updater reads GitHub release metadata and recognizes a numeric version code in parentheses in the release title or tag. This development phase does not publish an update or change release metadata.
+*   The bundled `app/release/output-metadata.json` describes an older `1.0.7` artifact and is not the current source version.
 *   **Major Capabilities**: Full sync, Leave Forecast V2, In-place Updates, Verification Engine.
 
 ## Known Limitations

@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.vnrvjiet.attendancemonitor.data.repository.AttendanceDay
 import com.vnrvjiet.attendancemonitor.util.TimeUtils
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -58,8 +59,6 @@ fun SyncStatusScreen(
     viewModel: SyncStatusViewModel = viewModel()
 ) {
     val uiState by viewModel.fullUiState.collectAsStateWithLifecycle()
-    val lastManual by viewModel.lastManualSyncAt.collectAsStateWithLifecycle()
-    val lastAuto by viewModel.lastAutoSyncAt.collectAsStateWithLifecycle()
 
     LaunchedEffect(uiState.navigateToSetup) {
         if (uiState.navigateToSetup) {
@@ -98,7 +97,11 @@ fun SyncStatusScreen(
                         CircularProgressIndicator(modifier = Modifier.size(64.dp))
                     } else {
                         Icon(
-                            if (uiState.error != null) Icons.Default.Warning else Icons.Default.CheckCircle,
+                            when {
+                                uiState.error != null -> Icons.Default.Warning
+                                uiState.success -> Icons.Default.CheckCircle
+                                else -> Icons.Default.Sync
+                            },
                             contentDescription = null,
                             modifier = Modifier.size(64.dp),
                             tint = if (uiState.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
@@ -112,14 +115,19 @@ fun SyncStatusScreen(
                 text = when {
                     uiState.isSyncing -> "Syncing..."
                     uiState.error != null -> "Sync Failed"
-                    else -> "Synced Successfully"
+                    uiState.success -> "Synced Successfully"
+                    else -> "Not Yet Synced"
                 },
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = uiState.error ?: "Your timetable and attendance are up to date.",
+                text = uiState.error ?: if (uiState.success) {
+                    "Last successful synchronization: ${formatTimestamp(uiState.latestSuccessfulSyncAt)}"
+                } else {
+                    "Attendance has not been synchronized yet."
+                },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 8.dp),
                 textAlign = TextAlign.Center
@@ -128,20 +136,23 @@ fun SyncStatusScreen(
             Spacer(modifier = Modifier.height(32.dp))
 
             SyncInfoCard(
-                lastManual = formatTimestamp(lastManual),
-                lastAuto = formatTimestamp(lastAuto),
+                lastManual = formatTimestamp(uiState.lastManualSyncAt),
+                lastAuto = formatTimestamp(uiState.latestAutomaticSyncAt),
                 isAutoEnabled = uiState.isAutoSyncEnabled
             )
 
-            if (uiState.hasUnviewedChanges && uiState.dailyChanges.isNotEmpty()) {
+            val currentDay = AttendanceDay.at()
+            if (uiState.comparisonDate == currentDay.date && uiState.comparisonZone == currentDay.zoneId &&
+                uiState.dailyChanges.isNotEmpty()
+            ) {
                 Spacer(modifier = Modifier.height(24.dp))
                 DailyChangesSection(
                     changes = uiState.dailyChanges,
                     showPercentage = uiState.showAttendancePercentage,
-                    overallYesterday = uiState.overallYesterday,
-                    overallToday = uiState.overallToday,
+                    overallPrevious = uiState.overallPrevious,
+                    overallLatest = uiState.overallLatest,
                     overallChange = uiState.overallChange,
-                    onAcknowledge = { viewModel.acknowledgeChanges() }
+                    onAcknowledge = { viewModel.acknowledgeChanges(uiState) }
                 )
             }
 
@@ -175,8 +186,8 @@ fun SyncStatusScreen(
 fun DailyChangesSection(
     changes: List<DailyChange>,
     showPercentage: Boolean,
-    overallYesterday: Float?,
-    overallToday: Float?,
+    overallPrevious: Float?,
+    overallLatest: Float?,
     overallChange: Float?,
     onAcknowledge: () -> Unit
 ) {
@@ -192,7 +203,7 @@ fun DailyChangesSection(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "Today's Changes", 
+                    "Attendance Changes",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
@@ -206,15 +217,15 @@ fun DailyChangesSection(
             
             changes.forEach { change ->
                 DailyChangeItem(change)
-                if (change != changes.last() || (showPercentage && overallToday != null)) {
+                if (change != changes.last() || (showPercentage && overallLatest != null)) {
                     HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 }
             }
 
-            if (showPercentage && overallToday != null) {
+            if (showPercentage && overallLatest != null) {
                 OverallAttendanceComparison(
-                    yesterday = overallYesterday,
-                    today = overallToday,
+                    previous = overallPrevious,
+                    latest = overallLatest,
                     change = overallChange
                 )
             }
@@ -223,7 +234,7 @@ fun DailyChangesSection(
 }
 
 @Composable
-fun OverallAttendanceComparison(yesterday: Float?, today: Float, change: Float?) {
+fun OverallAttendanceComparison(previous: Float?, latest: Float, change: Float?) {
     Column {
         Text(
             text = "Overall Attendance",
@@ -240,13 +251,13 @@ fun OverallAttendanceComparison(yesterday: Float?, today: Float, change: Float?)
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column {
-                Text("Yesterday", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(yesterday?.let { "${String.format(java.util.Locale.getDefault(), "%.2f", it)}%" } ?: "--", fontWeight = FontWeight.Medium)
+                Text("Previous check", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(previous?.let { "${String.format(java.util.Locale.getDefault(), "%.2f", it)}%" } ?: "--", fontWeight = FontWeight.Medium)
             }
             Icon(Icons.AutoMirrored.Filled.ArrowForward, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
             Column(horizontalAlignment = Alignment.End) {
-                Text("Today", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("${String.format(java.util.Locale.getDefault(), "%.2f", today)}%", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                Text("Latest sync", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("${String.format(java.util.Locale.getDefault(), "%.2f", latest)}%", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
             }
         }
 

@@ -4,28 +4,34 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.vnrvjiet.attendancemonitor.data.local.AppDatabase
-import com.vnrvjiet.attendancemonitor.data.local.entity.AttendanceSnapshotEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.EduPrimeAttendanceEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.SubjectMappingEntity
 import com.vnrvjiet.attendancemonitor.data.repository.*
+import com.vnrvjiet.attendancemonitor.util.observeAttendanceDays
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import java.util.concurrent.TimeUnit
 
 data class SyncUiState(
-    val lastSyncFormatted: String = "Never",
+    val lastManualSyncAt: Long = 0L,
+    val lastAutoSyncAt: Long = 0L,
+    val lastStartupSyncAt: Long = 0L,
     val isSyncing: Boolean = false,
     val isAutoSyncEnabled: Boolean = true,
-    val hasUnviewedChanges: Boolean = false,
+    val comparisonDate: String? = null,
+    val comparisonZone: String? = null,
+    val comparisonCacheTimestamp: Long = 0L,
     val showAttendancePercentage: Boolean = false,
     val dailyChanges: List<DailyChange> = emptyList(),
-    val overallYesterday: Float? = null,
-    val overallToday: Float? = null,
+    val overallPrevious: Float? = null,
+    val overallLatest: Float? = null,
     val overallChange: Float? = null,
     val error: String? = null,
-    val success: Boolean = false,
     val navigateToSetup: Boolean = false
-)
+) {
+    val latestAutomaticSyncAt: Long get() = maxOf(lastAutoSyncAt, lastStartupSyncAt)
+    val latestSuccessfulSyncAt: Long get() = maxOf(lastManualSyncAt, latestAutomaticSyncAt)
+    val success: Boolean get() = latestSuccessfulSyncAt > 0L
+}
 
 data class DailyChange(
     val subjectName: String,
@@ -48,85 +54,87 @@ class SyncStatusViewModel(application: Application) : AndroidViewModel(applicati
         settingsRepo,
         application
     )
-    private val verificationEngine = VerificationEngine(db, application)
 
-    val lastManualSyncAt = settingsRepo.lastManualSyncAt
-    val lastAutoSyncAt = settingsRepo.lastAutoSyncAt
+    private val lastManualSyncAt = settingsRepo.lastManualSyncAt
+    private val lastAutoSyncAt = settingsRepo.lastAutoSyncAt
+    private val lastStartupSyncAt = settingsRepo.lastStartupSyncAt
     val autoSyncEnabled = settingsRepo.autoSync
 
     val uiState: StateFlow<SyncUiState> = combine(
         listOf(
             lastManualSyncAt,
             lastAutoSyncAt,
+            lastStartupSyncAt,
             autoSyncEnabled,
-            settingsRepo.hasUnviewedChanges,
+            observeAttendanceDays(application),
             settingsRepo.showAttendancePercentage,
             db.eduPrimeAttendanceDao().getAllAttendance(),
-            db.attendanceSnapshotDao().getAllSnapshots(),
+            settingsRepo.dailyAttendanceBaseline,
             db.subjectMappingDao().getAllMappings()
         )
     ) { params ->
         val manual = params[0] as Long
         val auto = params[1] as Long
-        val enabled = params[2] as Boolean
-        val hasChanges = params[3] as Boolean
-        val showPercentage = params[4] as Boolean
-        val current = params[5] as List<EduPrimeAttendanceEntity>
-        val snapshots = params[6] as List<AttendanceSnapshotEntity>
-        val mappings = params[7] as List<SubjectMappingEntity>
+        val startup = params[2] as Long
+        val enabled = params[3] as Boolean
+        val day = params[4] as AttendanceDay
+        val showPercentage = params[5] as Boolean
+        val current = params[6] as List<EduPrimeAttendanceEntity>
+        val baseline = params[7] as DailyAttendanceBaseline?
+        val mappings = params[8] as List<SubjectMappingEntity>
 
-        val lastSync = if (manual > auto) manual else auto
         val mappingMap = mappings.associate { it.subjectCode to it.subjectName }
 
-        val dailyChanges = if (hasChanges) {
-            current.mapNotNull { curr ->
-                val snap = snapshots.find { it.subjectCode == curr.subjectCode }
-                if (snap != null && (snap.conductedClasses != curr.conductedClasses || snap.attendedClasses != curr.attendedClasses)) {
-                    DailyChange(
-                        subjectName = mappingMap[curr.subjectCode] ?: curr.subjectName ?: curr.subjectCode,
-                        subjectCode = curr.subjectCode,
-                        prevConducted = snap.conductedClasses,
-                        prevAttended = snap.attendedClasses,
-                        currConducted = curr.conductedClasses,
-                        currAttended = curr.attendedClasses
-                    )
-                } else null
+        val dailyChanges = if (baseline?.day == day) {
+            baseline.changesFor(day, current).map { curr ->
+                val totals = baseline.totals.getValue(curr.subjectCode)
+                DailyChange(
+                    subjectName = mappingMap[curr.subjectCode] ?: curr.subjectName ?: curr.subjectCode,
+                    subjectCode = curr.subjectCode,
+                    prevConducted = totals.conducted,
+                    prevAttended = totals.attended,
+                    currConducted = curr.conductedClasses,
+                    currAttended = curr.attendedClasses
+                )
             }
         } else emptyList()
 
-        var overallYesterday: Float? = null
-        var overallToday: Float? = null
+        var overallPrevious: Float? = null
+        var overallLatest: Float? = null
         var overallChange: Float? = null
 
-        if (showPercentage && snapshots.isNotEmpty()) {
-            val totalYesterdayConducted = snapshots.sumOf { it.conductedClasses }
-            val totalYesterdayAttended = snapshots.sumOf { it.attendedClasses }
+        if (showPercentage && baseline != null && dailyChanges.isNotEmpty()) {
+            val totalPreviousConducted = baseline.totals.values.sumOf { it.conducted }
+            val totalPreviousAttended = baseline.totals.values.sumOf { it.attended }
             
-            val totalTodayConducted = current.sumOf { it.conductedClasses }
-            val totalTodayAttended = current.sumOf { it.attendedClasses }
+            val totalLatestConducted = current.sumOf { it.conductedClasses }
+            val totalLatestAttended = current.sumOf { it.attendedClasses }
 
-            if (totalYesterdayConducted > 0) {
-                overallYesterday = (totalYesterdayAttended.toFloat() / totalYesterdayConducted) * 100
+            if (totalPreviousConducted > 0) {
+                overallPrevious = (totalPreviousAttended.toFloat() / totalPreviousConducted) * 100
             }
-            if (totalTodayConducted > 0) {
-                overallToday = (totalTodayAttended.toFloat() / totalTodayConducted) * 100
+            if (totalLatestConducted > 0) {
+                overallLatest = (totalLatestAttended.toFloat() / totalLatestConducted) * 100
             }
 
-            if (overallYesterday != null && overallToday != null) {
-                overallChange = overallToday - overallYesterday
+            if (overallPrevious != null && overallLatest != null) {
+                overallChange = overallLatest - overallPrevious
             }
         }
 
         SyncUiState(
-            lastSyncFormatted = formatLastSync(lastSync),
+            lastManualSyncAt = manual,
+            lastAutoSyncAt = auto,
+            lastStartupSyncAt = startup,
             isAutoSyncEnabled = enabled,
-            hasUnviewedChanges = hasChanges,
+            comparisonDate = day.date,
+            comparisonZone = day.zoneId,
+            comparisonCacheTimestamp = current.timestamp(),
             showAttendancePercentage = showPercentage,
             dailyChanges = dailyChanges,
-            overallYesterday = overallYesterday,
-            overallToday = overallToday,
-            overallChange = overallChange,
-            success = lastSync > 0L
+            overallPrevious = overallPrevious,
+            overallLatest = overallLatest,
+            overallChange = overallChange
         )
     }.stateIn(
         scope = viewModelScope,
@@ -144,25 +152,21 @@ class SyncStatusViewModel(application: Application) : AndroidViewModel(applicati
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SyncUiState())
 
     fun syncNow() {
+        if (_isSyncing.value) return
+        _isSyncing.value = true
+        _error.value = null
+        _navigateToSetup.value = false
+
         viewModelScope.launch {
-            _isSyncing.value = true
-            _error.value = null
-            _navigateToSetup.value = false
-            
-            val result = syncRepo.performSync()
-            result.onSuccess { hasMissing ->
-                settingsRepo.setLastManualSyncAt(System.currentTimeMillis())
-                // Run verification engine after manual sync
-                verificationEngine.run()
-                
-                if (hasMissing) {
-                    _navigateToSetup.value = true
+            try {
+                when (val outcome = syncRepo.performSync(SyncSource.MANUAL)) {
+                    is SyncOutcome.Success -> _navigateToSetup.value = outcome.hasMissingMappings
+                    is SyncOutcome.Failed -> _error.value = outcome.category.message
+                    is SyncOutcome.Skipped -> _error.value = "A synchronization is already in progress."
                 }
-            }.onFailure { e ->
-                _error.value = e.message ?: "Sync failed"
+            } finally {
+                _isSyncing.value = false
             }
-            
-            _isSyncing.value = false
         }
     }
 
@@ -170,20 +174,12 @@ class SyncStatusViewModel(application: Application) : AndroidViewModel(applicati
         _navigateToSetup.value = false
     }
 
-    fun acknowledgeChanges() {
+    fun acknowledgeChanges(state: SyncUiState) {
+        val date = state.comparisonDate ?: return
+        val zone = state.comparisonZone ?: return
         viewModelScope.launch {
-            syncRepo.acknowledgeChanges()
+            syncRepo.acknowledgeChanges(AttendanceDay(date, zone), state.comparisonCacheTimestamp)
         }
     }
 
-    private fun formatLastSync(timestamp: Long): String {
-        if (timestamp == 0L) return "Never"
-        val diff = System.currentTimeMillis() - timestamp
-        val minutes = TimeUnit.MILLISECONDS.toMinutes(diff)
-        return when {
-            minutes < 1 -> "Just now"
-            minutes < 60 -> "$minutes minutes ago"
-            else -> "${minutes / 60} hours ago"
-        }
-    }
 }

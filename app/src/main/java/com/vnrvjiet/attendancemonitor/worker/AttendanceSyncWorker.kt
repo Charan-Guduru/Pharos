@@ -6,56 +6,59 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.vnrvjiet.attendancemonitor.data.local.AppDatabase
 import com.vnrvjiet.attendancemonitor.data.repository.*
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 class AttendanceSyncWorker(
     context: Context,
     params: WorkerParameters
 ) : CoroutineWorker(context, params) {
 
-    private val WORK_TAG = "BackgroundSync"
-
     override suspend fun doWork(): Result {
-        Log.i(WORK_TAG, "Worker Started")
-        val database = AppDatabase.getDatabase(applicationContext)
-        val settingsRepo = SettingsRepository.getInstance(applicationContext)
-        
-        // 1. Check if Auto Sync is enabled
-        if (!settingsRepo.autoSync.first()) {
-            Log.i(WORK_TAG, "Worker Finished: Auto Sync disabled")
-            return Result.success()
+        val attemptNumber = runAttemptCount + 1
+        fun log(fields: String) {
+            Log.i(SyncRepository.SYNC_LOG_TAG, "source=PERIODIC attempt_number=$attemptNumber phase=worker $fields")
         }
 
-        val eduPrimeRepo = EduPrimeRepository()
+        log("outcome=started")
+        val outcome = try {
+            synchronize(attemptNumber)
+        } catch (exception: CancellationException) {
+            log("outcome=cancelled")
+            throw exception
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            SyncOutcome.Failed(SyncFailure.INTERNAL)
+        }
+
+        val decision = BackgroundSyncPolicy.decide(outcome, attemptNumber)
+        val result = when (outcome) {
+            is SyncOutcome.Success -> "outcome=success"
+            is SyncOutcome.Skipped -> "outcome=skipped reason=${outcome.reason} network=not_checked notification=none"
+            is SyncOutcome.Failed -> if (outcome.deferred) {
+                "outcome=deferred category=${outcome.category}"
+            } else {
+                "outcome=failure category=${outcome.category}"
+            }
+        }
+        log("$result retry_decision=$decision")
+        return if (decision == BackgroundSyncPolicy.Decision.RETRY) Result.retry() else Result.success()
+    }
+
+    private suspend fun synchronize(attemptNumber: Int): SyncOutcome {
+        val database = AppDatabase.getDatabase(applicationContext)
         val syncRepo = SyncRepository(
-            eduPrimeRepo,
+            EduPrimeRepository(),
             database.eduPrimeAttendanceDao(),
             database.subjectMappingDao(),
             NotificationRepository(database.notificationDao()),
             database.attendanceSnapshotDao(),
-            settingsRepo,
+            SettingsRepository.getInstance(applicationContext),
             applicationContext
         )
 
-        return try {
-            val syncResult = syncRepo.performSync()
-            if (syncResult.isSuccess) {
-                Log.i(WORK_TAG, "Sync Success")
-                settingsRepo.setLastAutoSyncAt(System.currentTimeMillis())
-                
-                // Trigger Verification Engine
-                VerificationEngine(database, applicationContext).run()
-                
-                Log.i(WORK_TAG, "Worker Finished")
-                Result.success()
-            } else {
-                Log.w(WORK_TAG, "Sync Failed: ${syncResult.exceptionOrNull()?.message}")
-                Result.retry()
-            }
-        } catch (e: Exception) {
-            Log.e(WORK_TAG, "Worker Finished: Failed with exception", e)
-            Result.retry()
-        }
+        return syncRepo.performSync(SyncSource.PERIODIC, workerAttempt = attemptNumber)
     }
 }
 

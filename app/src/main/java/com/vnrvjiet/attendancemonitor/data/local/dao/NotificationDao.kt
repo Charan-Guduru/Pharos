@@ -15,6 +15,20 @@ interface NotificationDao {
     @Query("SELECT * FROM notifications WHERE title = :title AND message = :message AND isRead = 0 ORDER BY timestamp DESC LIMIT 1")
     suspend fun getLatestUnreadByTitleAndMessage(title: String, message: String): NotificationEntity?
 
+    @Query("SELECT COUNT(*) FROM notifications WHERE type = 'SYNC_FAILED' AND title = :title AND message = :message")
+    suspend fun countMatchingSyncFailures(title: String, message: String): Int
+
+    @Query("DELETE FROM notifications WHERE type = 'SYNC_FAILED'")
+    suspend fun clearSyncFailures(): Int
+
+    @Transaction
+    suspend fun recordSyncFailure(notification: NotificationEntity): Boolean {
+        if (countMatchingSyncFailures(notification.title, notification.message) > 0) return false
+        clearSyncFailures()
+        insertNotification(notification)
+        return true
+    }
+
     @Update
     suspend fun updateNotification(notification: NotificationEntity)
 

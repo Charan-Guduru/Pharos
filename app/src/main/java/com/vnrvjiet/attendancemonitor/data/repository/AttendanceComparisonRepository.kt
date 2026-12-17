@@ -1,6 +1,5 @@
 package com.vnrvjiet.attendancemonitor.data.repository
 
-import android.util.Log
 import com.vnrvjiet.attendancemonitor.data.local.entity.AttendanceRecordEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.SubjectEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.TimetableEntryEntity
@@ -15,7 +14,6 @@ import com.vnrvjiet.attendancemonitor.data.local.entity.AttendanceSnapshotEntity
 import com.vnrvjiet.attendancemonitor.util.TimeUtils
 
 class AttendanceComparisonRepository {
-    private val TAG = "AttendanceComparison"
 
     private val ATTENDANCE_SEEKING_STATUSES = setOf(
         AttendanceStatus.PRESENT,
@@ -33,7 +31,6 @@ class AttendanceComparisonRepository {
         snapshots: List<AttendanceSnapshotEntity> = emptyList(),
         lastSyncedAt: Long = System.currentTimeMillis()
     ): Pair<List<ComparisonResult>, List<AttendanceRecordEntity>> {
-        Log.d(TAG, "Starting comparison for ${eduPrimeData.size} subjects")
         
         // 1. Map timetable entry ID to subject details (code + end time)
         val timetableInfo = timetable.associate { entry ->

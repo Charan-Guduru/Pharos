@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -20,11 +19,14 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.vnrvjiet.attendancemonitor.data.local.AppDatabase
 import com.vnrvjiet.attendancemonitor.data.repository.*
 import com.vnrvjiet.attendancemonitor.ui.components.UpdateDialog
 import com.vnrvjiet.attendancemonitor.ui.navigation.AppNavigation
 import com.vnrvjiet.attendancemonitor.ui.theme.PharosTheme
+import com.vnrvjiet.attendancemonitor.util.observeAttendanceDays
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
@@ -53,13 +55,28 @@ class MainActivity : FragmentActivity() {
         // Smart Startup Sync - ensure we catch up after long gaps
         lifecycle.addObserver(LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_START) {
-                triggerSyncCheck()
+                triggerSyncCheck(SyncSource.STARTUP)
+                lifecycleScope.launch(Dispatchers.IO) { createSyncRepository().initializeBackgroundWorker() }
             }
         })
 
         // Check for updates
         lifecycleScope.launch(Dispatchers.IO) {
             updateRepository.checkForUpdate(manualCheck = intent?.getBooleanExtra("SHOW_UPDATE_DIALOG", false) == true)
+        }
+
+        lifecycleScope.launch {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                observeAttendanceDays(applicationContext).collect {
+                    try {
+                        createSyncRepository().rolloverDailyComparison()
+                    } catch (exception: CancellationException) {
+                        throw exception
+                    } catch (_: Exception) {
+                        android.util.Log.w(SyncRepository.SYNC_LOG_TAG, "phase=daily_comparison outcome=failed")
+                    }
+                }
+            }
         }
 
         enableEdgeToEdge()
@@ -90,42 +107,51 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun triggerSyncCheck() {
+    private fun createSyncRepository(): SyncRepository {
+        val db = AppDatabase.getDatabase(applicationContext)
+        return SyncRepository(
+            eduPrimeRepo = EduPrimeRepository(),
+            attendanceDao = db.eduPrimeAttendanceDao(),
+            mappingDao = db.subjectMappingDao(),
+            notificationRepo = NotificationRepository(db.notificationDao()),
+            snapshotDao = db.attendanceSnapshotDao(),
+            settingsRepo = settingsRepository,
+            context = applicationContext
+        )
+    }
+
+    private fun triggerSyncCheck(source: SyncSource) {
         lifecycleScope.launch(Dispatchers.IO) {
-            val db = AppDatabase.getDatabase(applicationContext)
-            val syncRepo = SyncRepository(
-                eduPrimeRepo = EduPrimeRepository(),
-                attendanceDao = db.eduPrimeAttendanceDao(),
-                mappingDao = db.subjectMappingDao(),
-                notificationRepo = NotificationRepository(db.notificationDao()),
-                snapshotDao = db.attendanceSnapshotDao(),
-                settingsRepo = settingsRepository,
-                context = applicationContext
-            )
-            // Ensure worker is scheduled if enabled
-            syncRepo.initializeBackgroundWorker()
-            
-            // Smart Sync (handles both startup and return from background)
-            syncRepo.tryStartupSync()
+            createSyncRepository().performSync(source)
         }
     }
 
     private fun setupConnectivityListener() {
         val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        networkCallback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                super.onAvailable(network)
-                // Only trigger if app is in foreground
-                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                    triggerSyncCheck()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private var validatedNetwork: Network? = null
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    if (validatedNetwork == network) validatedNetwork = null
+                    return
+                }
+                if (validatedNetwork == network) return
+                validatedNetwork = network
+
+                lifecycleScope.launch {
+                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        triggerSyncCheck(SyncSource.CONNECTIVITY)
+                    }
                 }
             }
+
+            override fun onLost(network: Network) {
+                if (validatedNetwork == network) validatedNetwork = null
+            }
         }
-        
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
-        connectivityManager.registerNetworkCallback(request, networkCallback!!)
+        connectivityManager.registerDefaultNetworkCallback(callback)
+        networkCallback = callback
     }
 
     override fun onDestroy() {

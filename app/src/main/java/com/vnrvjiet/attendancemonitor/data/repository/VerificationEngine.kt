@@ -59,7 +59,6 @@ class VerificationEngine(private val db: AppDatabase, private val context: Conte
             updatedRecords.forEach { new ->
                 val old = localRecords.find { it.id == new.id }
                 if (old != null && old.verificationState != new.verificationState) {
-                    Log.d(TAG, "Updating record ${new.id}: ${old.verificationState} -> ${new.verificationState}")
                     
                     // Critical: Update the record with new state AND refresh timestamp
                     db.attendanceDao().updateRecord(new.copy(lastModified = System.currentTimeMillis()))

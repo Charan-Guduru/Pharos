@@ -1,6 +1,11 @@
 package com.vnrvjiet.attendancemonitor.data.repository
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Log
+import androidx.core.app.NotificationManagerCompat
+import androidx.room.withTransaction
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
@@ -15,11 +20,12 @@ import com.vnrvjiet.attendancemonitor.data.local.entity.EduPrimeAttendanceEntity
 import com.vnrvjiet.attendancemonitor.data.model.EduPrimeAttendanceRecord
 import com.vnrvjiet.attendancemonitor.util.NotificationHelper
 import com.vnrvjiet.attendancemonitor.worker.AttendanceSyncWorker
+import com.vnrvjiet.attendancemonitor.worker.BackgroundSyncPolicy
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import java.util.Calendar
+import kotlinx.coroutines.withContext
+import java.time.ZoneId
 import java.util.concurrent.TimeUnit
 
 class SyncRepository(
@@ -29,122 +35,188 @@ class SyncRepository(
     private val notificationRepo: NotificationRepository,
     private val snapshotDao: AttendanceSnapshotDao,
     private val settingsRepo: SettingsRepository,
-    private val context: android.content.Context? = null
+    private val context: Context? = null
 ) {
     private val TAG = "SyncRepository"
     val syncedAttendance: Flow<List<EduPrimeAttendanceEntity>> = attendanceDao.getAllAttendance()
     
     companion object {
-        private val syncMutex = Mutex()
+        internal const val SYNC_LOG_TAG = "PharosSync"
+        private const val SYNC_FAILURE_NOTIFICATION_ID = 999
+        private val coordinator = SyncCoordinator(log = { Log.i(SYNC_LOG_TAG, it) })
     }
 
-    /**
-     * Performs synchronization and returns a Result.
-     * The Boolean in Result indicates whether there are missing subject mappings.
-     */
-    suspend fun performSync(): Result<Boolean> = syncMutex.withLock {
-        Log.d(TAG, "Starting synchronization...")
+    suspend fun performSync(source: SyncSource, workerAttempt: Int = 1): SyncOutcome = withContext(Dispatchers.IO) {
+        val credentialsRevision = settingsRepo.syncCredentialsRevision
+        var publishAttendanceUpdate: suspend () -> Unit = {}
+        coordinator.run(
+            source = source,
+            autoEnabled = { settingsRepo.autoSync.value },
+            lastSuccessAt = {
+                maxOf(
+                    settingsRepo.lastManualSyncAt.value,
+                    settingsRepo.lastAutoSyncAt.value,
+                    settingsRepo.lastStartupSyncAt.value
+                )
+            },
+            recordSuccess = { timestamp ->
+                when (source) {
+                    SyncSource.MANUAL -> settingsRepo.setLastManualSyncAt(timestamp)
+                    SyncSource.PERIODIC -> settingsRepo.setLastAutoSyncAt(timestamp)
+                    SyncSource.STARTUP, SyncSource.CONNECTIVITY -> settingsRepo.setLastStartupSyncAt(timestamp)
+                }
+                settingsRepo.setLastVerified(timestamp)
+            },
+            refreshCache = {
+                checkNetwork(source, workerAttempt)
+                val retryAt = settingsRepo.portalRetryAtMillis
+                if (retryAt > System.currentTimeMillis()) {
+                    throw SyncException(SyncFailure.RATE_LIMITED, retryAtMillis = retryAt, deferred = true)
+                }
+                refreshCache { publishAttendanceUpdate = it }
+            },
+            verify = {
+                context?.let { VerificationEngine(AppDatabase.getDatabase(it), it).run() }
+            },
+            skipAutomaticWork = {
+                if (source == SyncSource.PERIODIC && settingsRepo.isBackgroundAuthenticationPaused) {
+                    SyncSkipReason.AUTHENTICATION_PAUSED
+                } else null
+            },
+            onComplete = { outcome ->
+                handleSyncCompletion(source, workerAttempt, credentialsRevision, outcome)
+                if (outcome is SyncOutcome.Success) publishAttendanceUpdate()
+            }
+        )
+    }
+
+    private suspend fun handleSyncCompletion(
+        source: SyncSource,
+        workerAttempt: Int,
+        credentialsRevision: Long,
+        outcome: SyncOutcome
+    ) {
+        fun notificationDecision(decision: String) {
+            Log.i(SYNC_LOG_TAG, "source=$source attempt_number=$workerAttempt phase=notification decision=$decision")
+        }
+
+        when (outcome) {
+            is SyncOutcome.Success -> {
+                settingsRepo.clearBackgroundSyncFailure()
+                val cleared = notificationRepo.clearSyncFailures()
+                context?.let { NotificationManagerCompat.from(it).cancel(SYNC_FAILURE_NOTIFICATION_ID) }
+                if (cleared > 0) notificationDecision("resolved")
+            }
+            is SyncOutcome.Failed -> {
+                outcome.retryAtMillis?.let { retryAt ->
+                    settingsRepo.portalRetryAtMillis = maxOf(settingsRepo.portalRetryAtMillis, retryAt)
+                }
+                if (source != SyncSource.PERIODIC) return
+                if (outcome.deferred) {
+                    notificationDecision("silent")
+                    return
+                }
+
+                val decision = BackgroundSyncPolicy.decide(outcome, workerAttempt)
+                if (outcome.category == SyncFailure.AUTHENTICATION) {
+                    if (credentialsRevision != settingsRepo.syncCredentialsRevision) {
+                        notificationDecision("superseded_credentials")
+                        return
+                    }
+                    settingsRepo.pauseBackgroundAuthentication(credentialsRevision)
+                }
+                val consecutiveFailures = settingsRepo.recordBackgroundSyncFailure(outcome.category)
+
+                if (!BackgroundSyncPolicy.shouldNotify(decision, consecutiveFailures)) {
+                    notificationDecision("silent")
+                    return
+                }
+
+                val message = outcome.category.message
+                if (notificationRepo.recordSyncFailure(message)) {
+                    context?.let {
+                        NotificationHelper.showNotification(it, "Synchronization Failed", message, SYNC_FAILURE_NOTIFICATION_ID)
+                    }
+                    notificationDecision("recorded")
+                } else {
+                    notificationDecision("deduplicated")
+                }
+            }
+            is SyncOutcome.Skipped -> Unit
+        }
+    }
+
+    private fun checkNetwork(source: SyncSource, workerAttempt: Int) {
+        val manager = context?.getSystemService(ConnectivityManager::class.java) ?: return
+        val active = manager.activeNetwork
+        val validated = active?.let(manager::getNetworkCapabilities)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        val state = when {
+            active == null -> "none"
+            validated -> "validated"
+            else -> "unvalidated"
+        }
+        Log.i(SYNC_LOG_TAG, "source=$source attempt_number=$workerAttempt phase=network eligibility=$state")
+        if (active == null || (source == SyncSource.PERIODIC && !validated)) {
+            throw SyncException(SyncFailure.NO_INTERNET)
+        }
+    }
+
+    private suspend fun refreshCache(onCommittedUpdate: (suspend () -> Unit) -> Unit): Boolean {
         val user = settingsRepo.getUsername()
         val pass = settingsRepo.getPassword()
         val dob = settingsRepo.getDob()
+        if (user.isEmpty() || pass.isEmpty()) throw SyncException(SyncFailure.MISSING_CREDENTIALS)
 
-        if (user.isEmpty() || pass.isEmpty()) {
-            Log.w(TAG, "Sync aborted: Missing credentials")
-            return Result.failure(Exception("Missing credentials"))
-        }
-
+        val requestTime = System.currentTimeMillis()
+        val remoteRecords = eduPrimeRepo.fetchAttendance(user, pass, dob)
+        val mappedCodes = mappingDao.getAllMappingsList().map { it.subjectCode }.toSet()
+        val previous = attendanceDao.getAllAttendanceList()
         val timestamp = System.currentTimeMillis()
-
-        // 1. Day Transition Logic: If it's a new day, reset snapshot to represent "Yesterday's final state"
-        val existingSnapshots = snapshotDao.getAllSnapshotsList()
-        if (existingSnapshots.isNotEmpty()) {
-            val lastSnapshotUpdate = existingSnapshots.firstOrNull()?.lastUpdated ?: 0L
-            if (!isSameDay(lastSnapshotUpdate, timestamp)) {
-                Log.i(TAG, "New day detected. Wiping yesterday's comparison.")
-                val yesterdayFinal = attendanceDao.getAllAttendanceList()
-                val freshSnapshots = yesterdayFinal.map {
-                    AttendanceSnapshotEntity(it.subjectCode, it.conductedClasses, it.attendedClasses, timestamp)
-                }
-                snapshotDao.updateSnapshot(freshSnapshots)
-                settingsRepo.setHasUnviewedChanges(false)
-            }
-        }
-
-        val fetchResult = eduPrimeRepo.fetchAttendance(user, pass, dob)
-        
-        return if (fetchResult.isSuccess) {
-            val remoteRecords = fetchResult.getOrNull() ?: emptyList()
-            
-            // 2. Change Detection logic (for "Today's Changes" UI)
-            val snapshots = snapshotDao.getAllSnapshotsList()
-            if (snapshots.isEmpty()) {
-                val initialSnapshots = remoteRecords.map {
-                    AttendanceSnapshotEntity(it.subjectCode, it.conductedClasses, it.attendedClasses, timestamp)
-                }
-                snapshotDao.updateSnapshot(initialSnapshots)
-                settingsRepo.setHasUnviewedChanges(false)
-            } else {
-                val changedForUI = remoteRecords.filter { remote ->
-                    val snap = snapshots.find { it.subjectCode == remote.subjectCode }
-                    // Only count as change if baseline exists and values differ
-                    snap != null && (snap.conductedClasses != remote.conductedClasses || snap.attendedClasses != remote.attendedClasses)
-                }
-                
-                if (changedForUI.isNotEmpty()) {
-                    settingsRepo.setHasUnviewedChanges(true)
-                    
-                    // 3. Notification Logic: Only notify if these changes are NEW since the LAST synchronization
-                    // This prevents duplicate notifications for the same portal state while the card remains unacknowledged.
-                    if (settingsRepo.eduPrimeUpdates.first()) {
-                        val lastSyncedData = attendanceDao.getAllAttendanceList()
-                        val newlyChanged = changedForUI.filter { remote ->
-                            val last = lastSyncedData.find { it.subjectCode == remote.subjectCode }
-                            last == null || last.conductedClasses != remote.conductedClasses || last.attendedClasses != remote.attendedClasses
-                        }
-                        
-                        if (newlyChanged.isNotEmpty()) {
-                            Log.i(TAG, "New portal updates detected. Sending notification.")
-                            sendAttendanceUpdateNotification(newlyChanged, lastSyncedData)
-                        }
-                    }
-                }
-            }
-
-            val entities = remoteRecords.map { remote ->
-                EduPrimeAttendanceEntity(
-                    subjectCode = remote.subjectCode,
-                    subjectName = remote.subjectName,
-                    conductedClasses = remote.conductedClasses,
-                    attendedClasses = remote.attendedClasses,
-                    attendancePercentage = remote.attendancePercentage,
-                    lastSyncedAt = timestamp
-                )
-            }
-            
-            attendanceDao.syncAttendance(entities)
-            settingsRepo.setLastVerified(timestamp)
-            
-            val existingMappings = mappingDao.getAllMappings().first()
-            val mappedCodes = existingMappings.map { it.subjectCode }.toSet()
-            val hasMissing = remoteRecords.any { it.subjectCode !in mappedCodes }
-            
-            Log.d(TAG, "Sync successful (Timestamp updated)")
-            Result.success(hasMissing)
-        } else {
-            val errorMsg = fetchResult.exceptionOrNull()?.message ?: "Sync failed"
-            Log.e(TAG, "Sync failed: $errorMsg")
-            
-            notificationRepo.addNotification(
-                title = "Synchronization Failed",
-                message = "Unable to synchronize with EduPrime: $errorMsg",
-                type = "SYNC_FAILED"
+        val zone = ZoneId.systemDefault()
+        val day = AttendanceDay.at(timestamp, zone)
+        val entities = remoteRecords.map { remote ->
+            EduPrimeAttendanceEntity(
+                subjectCode = remote.subjectCode,
+                subjectName = remote.subjectName,
+                conductedClasses = remote.conductedClasses,
+                attendedClasses = remote.attendedClasses,
+                attendancePercentage = remote.attendancePercentage,
+                lastSyncedAt = timestamp
             )
-            
-            context?.let {
-                NotificationHelper.showNotification(it, "Synchronization Failed", "Unable to synchronize with EduPrime.", 999)
-            }
-            Result.failure(fetchResult.exceptionOrNull() ?: Exception("Sync failed"))
         }
+
+        val baseline = ensureDailyBaseline(day, previous)
+        if (previous.isEmpty()) {
+            saveDailyBaseline(DailyAttendanceBaseline.capture(day, entities), "initialize_first_sync")
+        } else if (baseline.cacheTimestamp >= timestamp) {
+            saveDailyBaseline(baseline.copy(cacheTimestamp = timestamp - 1), "clock_adjustment")
+        }
+
+        val updateVerificationAndCache: suspend () -> Unit = {
+            val snapshots = snapshotDao.getAllSnapshotsList()
+            if (snapshots.isEmpty() || AttendanceDay.at(snapshots.first().lastUpdated, zone) != day) {
+                val baselineTime = if (AttendanceDay.at(requestTime, zone) == day) requestTime else timestamp
+                val verificationBaseline = previous.ifEmpty { entities }.map { entry ->
+                    AttendanceSnapshotEntity(entry.subjectCode, entry.conductedClasses, entry.attendedClasses, baselineTime)
+                }
+                snapshotDao.updateSnapshot(verificationBaseline)
+            }
+            attendanceDao.syncAttendance(entities)
+        }
+        context?.let { AppDatabase.getDatabase(it).withTransaction { updateVerificationAndCache() } }
+            ?: updateVerificationAndCache()
+
+        val oldByCode = previous.associateBy { it.subjectCode }
+        val newlyChanged = remoteRecords.filter { remote ->
+            oldByCode[remote.subjectCode]?.let {
+                it.conductedClasses != remote.conductedClasses || it.attendedClasses != remote.attendedClasses
+            } == true
+        }
+        if (newlyChanged.isNotEmpty() && settingsRepo.eduPrimeUpdates.value) {
+            onCommittedUpdate { sendAttendanceUpdateNotification(newlyChanged, previous) }
+        }
+        return remoteRecords.any { it.subjectCode !in mappedCodes }
     }
 
     /**
@@ -187,47 +259,47 @@ class SyncRepository(
         }
     }
 
-    private fun isSameDay(t1: Long, t2: Long): Boolean {
-        val cal1 = Calendar.getInstance().apply { timeInMillis = t1 }
-        val cal2 = Calendar.getInstance().apply { timeInMillis = t2 }
-        return cal1.get(Calendar.YEAR) == cal2.get(Calendar.YEAR) &&
-                cal1.get(Calendar.DAY_OF_YEAR) == cal2.get(Calendar.DAY_OF_YEAR)
-    }
-
-    suspend fun acknowledgeChanges() {
-        val currentAttendance = attendanceDao.getAllAttendanceList()
-        val timestamp = System.currentTimeMillis()
-        val newSnapshots = currentAttendance.map {
-            AttendanceSnapshotEntity(it.subjectCode, it.conductedClasses, it.attendedClasses, timestamp)
+    internal suspend fun rolloverDailyComparison() = withContext(Dispatchers.IO) {
+        coordinator.withExclusiveAccess {
+            ensureDailyBaseline(AttendanceDay.at(), attendanceDao.getAllAttendanceList())
         }
-        snapshotDao.updateSnapshot(newSnapshots)
-        settingsRepo.setHasUnviewedChanges(false)
-        Log.i(TAG, "Changes acknowledged. Snapshot updated.")
     }
 
-    suspend fun tryStartupSync() {
-        val enabled = settingsRepo.autoSync.first()
-        if (!enabled) return
-
-        val lastManual = settingsRepo.lastManualSyncAt.first()
-        val lastAuto = settingsRepo.lastAutoSyncAt.first()
-        val lastStartup = settingsRepo.lastStartupSyncAt.first()
-        val lastSync = maxOf(lastManual, maxOf(lastAuto, lastStartup))
-        
-        val fifteenMinutes = 15 * 60 * 1000L
-        if (System.currentTimeMillis() - lastSync > fifteenMinutes) {
-            Log.i(TAG, "Executing Smart Startup Sync...")
-            val result = performSync()
-            if (result.isSuccess) {
-                settingsRepo.setLastStartupSyncAt(System.currentTimeMillis())
-                context?.let {
-                    val db = AppDatabase.getDatabase(it)
-                    VerificationEngine(db, it).run()
+    internal suspend fun acknowledgeChanges(expectedDay: AttendanceDay, expectedCacheTimestamp: Long) =
+        withContext(Dispatchers.IO) {
+            coordinator.withExclusiveAccess {
+                val current = attendanceDao.getAllAttendanceList()
+                val day = AttendanceDay.at()
+                ensureDailyBaseline(day, current)
+                val acknowledged = DailyAttendanceBaseline.acknowledge(expectedDay, expectedCacheTimestamp, day, current)
+                if (acknowledged != null) {
+                    saveDailyBaseline(acknowledged, "acknowledged")
+                } else {
+                    Log.i(SYNC_LOG_TAG, "phase=daily_comparison decision=skip reason=stale_acknowledgment")
                 }
             }
-        } else {
-            Log.d(TAG, "Startup Sync skipped: Last sync was recent")
         }
+
+    private fun ensureDailyBaseline(
+        day: AttendanceDay,
+        cache: List<EduPrimeAttendanceEntity>
+    ): DailyAttendanceBaseline {
+        val existing = settingsRepo.dailyAttendanceBaseline.value
+        val current = DailyAttendanceBaseline.forDay(existing, day, cache)
+        if (existing === current) {
+            Log.i(SYNC_LOG_TAG, "phase=daily_comparison decision=skip reason=same_day")
+            return current
+        }
+
+        val reason = if (existing == null) "initialize_or_recover" else "day_or_timezone_changed"
+        Log.i(SYNC_LOG_TAG, "phase=daily_comparison decision=rollover reason=$reason stale_comparison=invalidated")
+        return current.also { saveDailyBaseline(it, reason) }
+    }
+
+    private fun saveDailyBaseline(baseline: DailyAttendanceBaseline, reason: String) {
+        val saved = settingsRepo.saveDailyAttendanceBaseline(baseline)
+        Log.i(SYNC_LOG_TAG, "phase=daily_comparison reason=$reason baseline_update=${if (saved) "committed" else "failed"}")
+        check(saved) { "Unable to persist daily attendance comparison" }
     }
 
     /**

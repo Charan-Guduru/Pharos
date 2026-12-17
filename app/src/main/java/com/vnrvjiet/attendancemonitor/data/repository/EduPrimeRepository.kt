@@ -1,24 +1,27 @@
 package com.vnrvjiet.attendancemonitor.data.repository
 
-import android.util.Log
-import com.vnrvjiet.attendancemonitor.BuildConfig
+import com.google.gson.JsonParseException
+import com.google.gson.stream.MalformedJsonException
 import com.vnrvjiet.attendancemonitor.data.model.EduPrimeAttendanceRecord
 import com.vnrvjiet.attendancemonitor.data.model.LoginResult
 import com.vnrvjiet.attendancemonitor.data.remote.EduPrimeApi
 import com.vnrvjiet.attendancemonitor.data.remote.SessionCookieJar
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
-import okhttp3.logging.HttpLoggingInterceptor
 import org.jsoup.Jsoup
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import retrofit2.converter.scalars.ScalarsConverterFactory
+import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 class EduPrimeRepository {
-    private val TAG = "EduPrimeRepo"
     private val cookieJar = SessionCookieJar()
     private val BASE_URL = "https://automation.vnrvjiet.ac.in/"
     
@@ -26,23 +29,10 @@ class EduPrimeRepository {
         cookieJar(cookieJar)
         connectTimeout(30, TimeUnit.SECONDS)
         readTimeout(30, TimeUnit.SECONDS)
+        callTimeout(45, TimeUnit.SECONDS)
+        retryOnConnectionFailure(false)
         followRedirects(true)
         followSslRedirects(true)
-        
-        if (BuildConfig.DEBUG) {
-            val logging = HttpLoggingInterceptor { message ->
-                var safeMessage = message
-                val sensitiveKeys = listOf("xpassword", "password", "Cookie", "Token", "__RequestVerificationToken")
-                sensitiveKeys.forEach { key ->
-                    if (safeMessage.contains(key, ignoreCase = true)) {
-                        safeMessage = "[SCRUBBED]"
-                    }
-                }
-                Log.d("EduPrimeWire", safeMessage)
-            }
-            logging.level = HttpLoggingInterceptor.Level.BODY
-            addInterceptor(logging)
-        }
     }.build()
 
     private val api = Retrofit.Builder()
@@ -61,9 +51,13 @@ class EduPrimeRepository {
             LoginResult.NetworkUnavailable
         } catch (e: SocketTimeoutException) {
             LoginResult.Timeout
-        } catch (e: Exception) {
-            Log.e(TAG, "Auth failed: ${e.message}")
-            LoginResult.Error(e.message ?: "Unknown error")
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: SyncException) {
+            exception.httpStatus?.let { LoginResult.HttpError(it) }
+                ?: LoginResult.Error(exception.category.message)
+        } catch (_: Exception) {
+            LoginResult.Error("Unable to check EduPrime login.")
         } finally {
             cookieJar.clear()
         }
@@ -75,7 +69,9 @@ class EduPrimeRepository {
         }
 
         val loginPageResponse = api.getLoginPage()
-        if (!loginPageResponse.isSuccessful) return LoginResult.HttpError(loginPageResponse.code())
+        if (!loginPageResponse.isSuccessful) {
+            throw portalHttpFailure(loginPageResponse.code(), loginPageResponse.headers()["Retry-After"], authenticated = false)
+        }
         
         val html = loginPageResponse.body() ?: return LoginResult.UnexpectedResponse
         val document = Jsoup.parse(html)
@@ -96,6 +92,9 @@ class EduPrimeRepository {
             dob = MultipartBody.Part.createFormData("xDob", dob)
         )
         
+        if (!loginResponse.isSuccessful) {
+            throw portalHttpFailure(loginResponse.code(), loginResponse.headers()["Retry-After"], authenticated = false)
+        }
         val responseBody = loginResponse.body() ?: ""
         val isStatusSuccess = responseBody.contains("\"Status\":1")
         val isStatusFailure = responseBody.contains("\"Status\":0") || responseBody.contains("Invalid Username or Password", ignoreCase = true)
@@ -109,84 +108,51 @@ class EduPrimeRepository {
         }
     }
 
-    suspend fun fetchAttendance(user: String, pass: String, dob: String): Result<List<EduPrimeAttendanceRecord>> {
-        return try {
+    suspend fun fetchAttendance(user: String, pass: String, dob: String): List<EduPrimeAttendanceRecord> {
+        var authenticated = false
+        try {
             cookieJar.clear()
-            
-            val loginResult = performLogin(user, pass, dob)
-            if (loginResult !is LoginResult.Success) {
-                return Result.failure(Exception("Login failed"))
+
+            when (performLogin(user, pass, dob)) {
+                LoginResult.Success -> authenticated = true
+                LoginResult.InvalidCredentials -> throw SyncException(SyncFailure.AUTHENTICATION)
+                else -> throw SyncException(SyncFailure.INVALID_RESPONSE)
             }
 
             val stdInfoResponse = api.getStdInfo()
             if (!stdInfoResponse.isSuccessful) {
-                return Result.failure(Exception("Portal communication failed"))
+                throw portalHttpFailure(stdInfoResponse.code(), stdInfoResponse.headers()["Retry-After"], authenticated = true)
             }
-            
-            val stdInfoHtml = stdInfoResponse.body() ?: return Result.failure(Exception("Empty response"))
-            val studentId = extractStudentId(stdInfoHtml) ?: return Result.failure(Exception("Data inaccessible"))
-            
+            val studentId = stdInfoResponse.body()?.let(::extractStudentId)
+                ?: throw SyncException(SyncFailure.INVALID_RESPONSE)
+
             val attendanceResponse = api.getAttendanceData(studentId)
             if (!attendanceResponse.isSuccessful) {
-                return Result.failure(Exception("HTTP ${attendanceResponse.code()}"))
+                throw portalHttpFailure(attendanceResponse.code(), attendanceResponse.headers()["Retry-After"], authenticated = true)
             }
+            val response = attendanceResponse.body() ?: throw SyncException(SyncFailure.INVALID_RESPONSE)
+            if (response.status != 1) throw SyncException(SyncFailure.PORTAL)
 
-            val jsonResponse = attendanceResponse.body() ?: return Result.failure(Exception("Invalid format"))
-            if (jsonResponse.status != 1) {
-                return Result.failure(Exception("Request rejected by server"))
-            }
-
-            val doc = Jsoup.parse(jsonResponse.data)
-            val table = doc.select("table").firstOrNull { table ->
-                table.select("tr").firstOrNull()?.text()?.contains("Cumulative", ignoreCase = true) == true
-            }
-
-            if (table == null) return Result.success(emptyList())
-
-            val records = mutableListOf<EduPrimeAttendanceRecord>()
-            val rows = table.select("tr").drop(1)
-
-            rows.forEach { row ->
-                val th = row.selectFirst("th")
-                val cells = row.select("td")
-                val rowText = row.text()
-
-                if (th?.text()?.contains("Total", ignoreCase = true) == true || rowText.contains("Total", ignoreCase = true)) {
-                    return@forEach
-                }
-
-                val subjectCode = th?.text()?.trim() ?: ""
-                val cumulativeCell = cells.lastOrNull()?.text()?.trim() ?: ""
-
-                if (subjectCode.isNotEmpty() && cumulativeCell.contains("/")) {
-                    try {
-                        val parts = cumulativeCell.split("/").map { it.trim() }
-                        if (parts.size >= 2) {
-                            val attended = parts[0].toIntOrNull() ?: 0
-                            val conducted = parts[1].toIntOrNull() ?: 0
-                            val percentage = if (conducted > 0) (attended.toDouble() / conducted * 100) else 0.0
-
-                            records.add(EduPrimeAttendanceRecord(
-                                subjectCode = subjectCode,
-                                subjectName = subjectCode,
-                                conductedClasses = conducted,
-                                attendedClasses = attended,
-                                attendancePercentage = percentage
-                            ))
-                        }
-                    } catch (e: Exception) {
-                        // Silent skip
-                    }
-                }
-            }
-
-            Result.success(records)
-        } catch (e: Exception) {
-            Log.e(TAG, "Sync error", e)
-            Result.failure(e)
+            return EduPrimeAttendanceParser.parse(response.data ?: throw SyncException(SyncFailure.INVALID_RESPONSE))
+        } catch (exception: SocketTimeoutException) {
+            throw SyncException(SyncFailure.TIMEOUT)
+        } catch (exception: JsonParseException) {
+            throw SyncException(SyncFailure.INVALID_RESPONSE)
+        } catch (exception: MalformedJsonException) {
+            throw SyncException(SyncFailure.INVALID_RESPONSE)
+        } catch (exception: IOException) {
+            currentCoroutineContext().ensureActive()
+            throw SyncException(SyncFailure.NETWORK)
         } finally {
-            try { api.logout() } catch (e: Exception) { /* Ignore */ }
-            cookieJar.clear()
+            try {
+                currentCoroutineContext().ensureActive()
+                if (authenticated) withTimeoutOrNull(5_000) { api.logout() }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (_: Exception) {
+            } finally {
+                cookieJar.clear()
+            }
         }
     }
 

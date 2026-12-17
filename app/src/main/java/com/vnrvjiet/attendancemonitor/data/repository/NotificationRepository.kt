@@ -24,6 +24,17 @@ class NotificationRepository(private val dao: NotificationDao) {
         }
     }
 
+    suspend fun recordSyncFailure(message: String): Boolean = dao.recordSyncFailure(
+        NotificationEntity(
+            title = "Synchronization Failed",
+            message = message,
+            type = "SYNC_FAILED",
+            timestamp = System.currentTimeMillis()
+        )
+    )
+
+    suspend fun clearSyncFailures(): Int = dao.clearSyncFailures()
+
     suspend fun markAsRead(id: Long) {
         dao.markAsRead(id)
     }

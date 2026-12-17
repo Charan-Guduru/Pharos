@@ -2,6 +2,8 @@ package com.vnrvjiet.attendancemonitor.data.repository
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.google.gson.Gson
+import com.google.gson.JsonParseException
 import com.vnrvjiet.attendancemonitor.util.SecurePreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,8 +44,9 @@ class SettingsRepository private constructor(context: Context) {
     private val _theme = MutableStateFlow(prefs.getString("app_theme", "System") ?: "System")
     val theme: StateFlow<String> = _theme.asStateFlow()
 
-    private val _hasUnviewedChanges = MutableStateFlow(prefs.getBoolean("has_unviewed_changes", false))
-    val hasUnviewedChanges: StateFlow<Boolean> = _hasUnviewedChanges.asStateFlow()
+    private val comparisonGson = Gson()
+    private val _dailyAttendanceBaseline = MutableStateFlow(readDailyAttendanceBaseline())
+    internal val dailyAttendanceBaseline = _dailyAttendanceBaseline.asStateFlow()
     
     // Non-Flow flag. This is transient and only true DURING the execution block of a backup restore.
     var isRestoringBackup: Boolean
@@ -65,7 +68,6 @@ class SettingsRepository private constructor(context: Context) {
             "last_manual_sync_at" -> _lastManualSyncAt.value = sharedPrefs.getLong(key, 0L)
             "last_startup_sync_at" -> _lastStartupSyncAt.value = sharedPrefs.getLong(key, 0L)
             "last_update_prompt_at" -> _lastUpdatePromptAt.value = sharedPrefs.getLong(key, 0L)
-            "has_unviewed_changes" -> _hasUnviewedChanges.value = sharedPrefs.getBoolean(key, false)
         }
     }
 
@@ -96,7 +98,10 @@ class SettingsRepository private constructor(context: Context) {
     fun getDob(): String = prefs.getString("eduprime_dob", "") ?: ""
 
     fun saveCredentials(user: String, pass: String, dob: String = "") {
+        val credentialsChanged = user != getUsername() || pass != getPassword() ||
+            (dob.isNotEmpty() && dob != getDob())
         prefs.edit().apply {
+            if (credentialsChanged) putLong("sync_credentials_revision", syncCredentialsRevision + 1)
             putString("eduprime_user", user)
             putString("eduprime_pass", pass)
             if (dob.isNotEmpty()) putString("eduprime_dob", dob)
@@ -104,6 +109,40 @@ class SettingsRepository private constructor(context: Context) {
             putLong("last_verified", 0L)
         }.apply()
         _lastVerified.value = 0L
+    }
+
+    internal val syncCredentialsRevision: Long
+        get() = prefs.getLong("sync_credentials_revision", 0L)
+
+    internal val isBackgroundAuthenticationPaused: Boolean
+        get() = prefs.getLong("sync_rejected_credentials_revision", -1L) == syncCredentialsRevision
+
+    internal fun pauseBackgroundAuthentication(revision: Long) {
+        prefs.edit().putLong("sync_rejected_credentials_revision", revision).apply()
+    }
+
+    internal var portalRetryAtMillis: Long
+        get() = prefs.getLong("sync_portal_retry_at", 0L)
+        set(value) = prefs.edit().putLong("sync_portal_retry_at", value).apply()
+
+    internal fun recordBackgroundSyncFailure(category: SyncFailure): Int {
+        val count = if (prefs.getString("sync_background_failure_category", null) == category.name) {
+            (prefs.getInt("sync_background_failure_count", 0) + 1).coerceAtMost(3)
+        } else 1
+        prefs.edit()
+            .putString("sync_background_failure_category", category.name)
+            .putInt("sync_background_failure_count", count)
+            .apply()
+        return count
+    }
+
+    internal fun clearBackgroundSyncFailure() {
+        prefs.edit()
+            .remove("sync_background_failure_category")
+            .remove("sync_background_failure_count")
+            .remove("sync_rejected_credentials_revision")
+            .remove("sync_portal_retry_at")
+            .apply()
     }
 
     fun setLastVerified(timestamp: Long) {
@@ -171,8 +210,21 @@ class SettingsRepository private constructor(context: Context) {
         _theme.value = theme
     }
 
-    fun setHasUnviewedChanges(has: Boolean) {
-        prefs.edit().putBoolean("has_unviewed_changes", has).apply()
-        _hasUnviewedChanges.value = has
+    private fun readDailyAttendanceBaseline(): DailyAttendanceBaseline? {
+        val saved = prefs.getString("daily_attendance_baseline", null) ?: return null
+        return try {
+            comparisonGson.fromJson(saved, DailyAttendanceBaseline::class.java)
+        } catch (_: JsonParseException) {
+            null
+        }
+    }
+
+    internal fun saveDailyAttendanceBaseline(baseline: DailyAttendanceBaseline): Boolean {
+        val saved = prefs.edit()
+            .putString("daily_attendance_baseline", comparisonGson.toJson(baseline))
+            .remove("has_unviewed_changes")
+            .commit()
+        if (saved) _dailyAttendanceBaseline.value = baseline
+        return saved
     }
 }
