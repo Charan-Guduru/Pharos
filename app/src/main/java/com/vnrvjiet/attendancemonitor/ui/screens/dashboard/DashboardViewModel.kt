@@ -5,9 +5,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.vnrvjiet.attendancemonitor.data.local.AppDatabase
 import com.vnrvjiet.attendancemonitor.data.local.entity.*
+import com.vnrvjiet.attendancemonitor.data.model.AttendanceRules
 import com.vnrvjiet.attendancemonitor.data.model.AttendanceStatus
-import com.vnrvjiet.attendancemonitor.data.model.SyncStatus
-import com.vnrvjiet.attendancemonitor.data.model.VerificationState
+import com.vnrvjiet.attendancemonitor.util.observeAttendanceDays
+import kotlinx.coroutines.CancellationException
 import com.vnrvjiet.attendancemonitor.data.repository.*
 import com.vnrvjiet.attendancemonitor.util.TimeUtils
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -19,6 +20,7 @@ data class DashboardUiState(
     val timetable: List<DashboardItem> = emptyList(),
     val weeklyTimetable: List<WeeklyDayGroup> = emptyList(),
     val selectedDay: Int = Calendar.getInstance().get(Calendar.DAY_OF_WEEK).let { if (it == Calendar.SUNDAY) 7 else it - 1 },
+    val selectedDate: Long = 0L,
     val overallPercentage: Float = 0f,
     val isSynced: Boolean = false,
     val isTimetableConfigured: Boolean = true,
@@ -43,9 +45,10 @@ data class DashboardItem(
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getDatabase(application)
-    private val timetableRepo = RoomTimetableRepository(db.timetableDao())
+    private val timetableRepo = RoomTimetableRepository(db)
     private val subjectRepo = RoomSubjectRepository(db.subjectDao())
     private val attendanceRepo = RoomAttendanceRepository(db.attendanceDao())
+    private val dashboardAttendance = DashboardAttendanceRepository(db)
     private val settingsRepo = SettingsRepository.getInstance(application)
     private val mappingDao = db.subjectMappingDao()
     private val eduPrimeDao = db.eduPrimeAttendanceDao()
@@ -70,8 +73,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    val uiState: StateFlow<DashboardUiState> = _selectedDay.flatMapLatest { selectedDay ->
-        val selectedDayMidnight = getMidnightForDay(selectedDay)
+    val uiState: StateFlow<DashboardUiState> = combine(_selectedDay, observeAttendanceDays(application)) { weekday, _ ->
+        weekday to getMidnightForDay(weekday)
+    }.flatMapLatest { (selectedDay, selectedDayMidnight) ->
         combine(
             timetableRepo.getAllTimetableEntries(),
             subjectRepo.getAllSubjects(),
@@ -118,11 +122,12 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }.filter { it.items.isNotEmpty() }
             
-            val overallPresent = remoteData.sumOf { it.attendedClasses }
-            val overallTotal = remoteData.sumOf { it.conductedClasses }
+            val official = AttendanceRules.officialTotals(remoteData, subjects)
+            val overallPresent = official.sumOf { it.attendedClasses }
+            val overallTotal = official.sumOf { it.conductedClasses }
             val percentage = if (overallTotal > 0) (overallPresent.toFloat() / overallTotal) * 100 else 0f
             
-            val threshold = 0.75f
+            val threshold = (AttendanceRules.MINIMUM_PERCENT / 100).toFloat()
             val isLead = (overallPresent.toFloat() / (if (overallTotal == 0) 1 else overallTotal)) >= threshold
             
             val classesChange = if (isLead) {
@@ -135,6 +140,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 timetable = filteredItems,
                 weeklyTimetable = weeklyGroups,
                 selectedDay = selectedDay,
+                selectedDate = selectedDayMidnight,
                 overallPercentage = percentage,
                 isSynced = remoteData.isNotEmpty(),
                 isTimetableConfigured = allEntries.isNotEmpty(),
@@ -154,65 +160,50 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         _selectedDay.value = day
     }
 
-    fun recordAttendance(timetableEntryId: Long, status: AttendanceStatus) {
-        viewModelScope.launch {
-            val date = getMidnightForDay(_selectedDay.value)
-            val existingRecord = attendanceRepo.getRecordForEntryAndDate(timetableEntryId, date)
-            if (existingRecord != null) {
-                val updatedRecord = existingRecord.copy(
-                    status = status,
-                    lastModified = System.currentTimeMillis(),
-                    syncStatus = SyncStatus.PENDING,
-                    verificationState = VerificationState.PENDING
-                )
-                attendanceRepo.updateRecord(updatedRecord)
-            } else {
-                val newRecord = AttendanceRecordEntity(
-                    date = date,
-                    timetableEntryId = timetableEntryId,
-                    status = status,
-                    syncStatus = SyncStatus.PENDING,
-                    verificationState = VerificationState.PENDING,
-                    remarks = null,
-                    lastModified = System.currentTimeMillis()
-                )
-                attendanceRepo.insertRecord(newRecord)
+    private val _wholeDayPlan = MutableStateFlow<WholeDayPlan?>(null)
+    internal val wholeDayPlan = _wholeDayPlan.asStateFlow()
+    private val _actionError = MutableStateFlow<String?>(null)
+    val actionError = _actionError.asStateFlow()
+
+    fun clearActionError() { _actionError.value = null }
+
+    fun recordAttendance(timetableEntryId: Long, status: AttendanceStatus, remarks: String? = null) {
+        val day = uiState.value
+        runAttendanceAction {
+            if (!dashboardAttendance.record(timetableEntryId, day.selectedDate, day.selectedDay, status, remarks)) {
+                _actionError.value = "This period is no longer eligible or has conflicting records."
             }
         }
     }
 
-    fun markWholeDay(status: AttendanceStatus) {
+    fun reviewWholeDay(status: AttendanceStatus) {
+        val day = uiState.value
+        runAttendanceAction {
+            _wholeDayPlan.value = dashboardAttendance.plan(day.selectedDate, day.selectedDay, status)
+        }
+    }
+
+    fun cancelWholeDay() { _wholeDayPlan.value = null }
+
+    fun markWholeDay() {
+        val plan = _wholeDayPlan.value ?: return
+        cancelWholeDay()
+        if (plan.affectedCount == 0) return
+        runAttendanceAction {
+            if (!dashboardAttendance.apply(plan)) {
+                _actionError.value = "Attendance changed since review. Review the day again before applying."
+            }
+        }
+    }
+
+    private fun runAttendanceAction(action: suspend () -> Unit) {
         viewModelScope.launch {
-            val selectedDay = _selectedDay.value
-            val date = getMidnightForDay(selectedDay)
-            val allTimetableEntries = timetableRepo.getAllTimetableEntries().first()
-            val subjects = subjectRepo.getAllSubjects().first()
-            val todayEntries = allTimetableEntries.filter { it.dayOfWeek == selectedDay }
-            
-            todayEntries.forEach { entry ->
-                // Skip untracked entries securely using the double-condition
-                val subject = if (entry.subjectId != null) subjects.find { it.id == entry.subjectId } else null
-                if (!entry.isAttendanceTracked || subject?.isAttendanceSubject != true) return@forEach
-                
-                val existing = attendanceRepo.getRecordForEntryAndDate(entry.id, date)
-                if (existing != null) {
-                    attendanceRepo.updateRecord(existing.copy(
-                        status = status,
-                        lastModified = System.currentTimeMillis(),
-                        syncStatus = SyncStatus.PENDING,
-                        verificationState = VerificationState.PENDING
-                    ))
-                } else {
-                    attendanceRepo.insertRecord(AttendanceRecordEntity(
-                        date = date,
-                        timetableEntryId = entry.id,
-                        status = status,
-                        syncStatus = SyncStatus.PENDING,
-                        verificationState = VerificationState.PENDING,
-                        remarks = null,
-                        lastModified = System.currentTimeMillis()
-                    ))
-                }
+            try {
+                action()
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (_: Exception) {
+                _actionError.value = "Unable to save attendance. Try again."
             }
         }
     }

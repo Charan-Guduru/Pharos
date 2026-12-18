@@ -4,6 +4,21 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vnrvjiet.attendancemonitor.data.local.AppDatabase
+import com.vnrvjiet.attendancemonitor.data.repository.SemesterRepository
+import com.vnrvjiet.attendancemonitor.data.repository.SyncRepository
+import com.vnrvjiet.attendancemonitor.ui.screens.setup.SemesterReviewDialog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -27,6 +42,48 @@ import com.vnrvjiet.attendancemonitor.util.safePopBackStack
 @Composable
 fun AppNavigation() {
     val navController = rememberNavController()
+    val context = LocalContext.current.applicationContext
+    val semesters = remember(context) { SemesterRepository(AppDatabase.getDatabase(context)) }
+    val review by semesters.review.collectAsStateWithLifecycle(initialValue = null)
+    val scope = rememberCoroutineScope()
+    var reopenedKey by remember { mutableStateOf<String?>(null) }
+    var reviewing by remember { mutableStateOf(false) }
+    var reviewError by remember { mutableStateOf<String?>(null) }
+
+    review?.takeIf { !it.postponed || reopenedKey == it.key }?.let { candidate ->
+        fun submit(confirm: Boolean) {
+            if (reviewing) return
+            reviewing = true
+            reviewError = null
+            scope.launch {
+                try {
+                    val confirmed = withContext(Dispatchers.IO) {
+                        SyncRepository.coordinator.withExclusiveAccess {
+                            if (confirm) semesters.confirm(candidate.key) else {
+                                semesters.postpone(candidate.key)
+                                false
+                            }
+                        }
+                    }
+                    reopenedKey = null
+                    if (confirmed) {
+                        navController.navigate(Screen.TimetableSetup.route) {
+                            popUpTo(Screen.Dashboard.route)
+                            launchSingleTop = true
+                        }
+                    }
+                    else if (confirm) reviewError = "The portal response changed. Review the latest subjects."
+                } catch (exception: CancellationException) {
+                    throw exception
+                } catch (_: Exception) {
+                    reviewError = "The semester could not be changed. Your current semester was preserved."
+                } finally {
+                    reviewing = false
+                }
+            }
+        }
+        SemesterReviewDialog(candidate, reviewing, reviewError, { submit(true) }, { submit(false) })
+    }
 
     NavHost(
         navController = navController,
@@ -56,7 +113,8 @@ fun AppNavigation() {
         composable(Screen.SyncStatus.route) {
             SyncStatusScreen(
                 onBack = { navController.safePopBackStack() },
-                onNavigateToSetup = { navController.safeNavigate(Screen.SemesterSetup.route) }
+                onNavigateToSetup = { navController.safeNavigate(Screen.SemesterSetup.route) },
+                onReviewSemester = review?.let { candidate -> { reopenedKey = candidate.key; reviewError = null } }
             )
         }
         composable(Screen.SemesterSetup.route) {

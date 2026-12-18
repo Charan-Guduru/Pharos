@@ -12,5 +12,6 @@ data class SubjectEntity(
     val facultyName: String,
     val roomNumber: String,
     val color: Int,
-    val isAttendanceSubject: Boolean
+    val isAttendanceSubject: Boolean,
+    val archiveId: Long? = null
 )

@@ -10,7 +10,7 @@ enum class SyncSource {
 }
 
 enum class SyncSkipReason {
-    DISABLED, FRESH, IN_PROGRESS, AUTHENTICATION_PAUSED
+    DISABLED, FRESH, IN_PROGRESS, AUTHENTICATION_PAUSED, SEMESTER_REVIEW, INCOMPLETE_SUBJECT_SET
 }
 
 enum class SyncFailure(val message: String) {
@@ -36,6 +36,8 @@ sealed interface SyncOutcome {
         val deferred: Boolean = false
     ) : SyncOutcome
 }
+
+internal class SyncDeferred(val reason: SyncSkipReason) : Exception()
 
 internal class SyncException(
     val category: SyncFailure,
@@ -119,6 +121,8 @@ internal class SyncCoordinator(
                 event("phase=verification outcome=failure category=INTERNAL")
             }
             return complete(SyncOutcome.Success(hasMissingMappings))
+        } catch (exception: SyncDeferred) {
+            return skip(exception.reason)
         } catch (exception: CancellationException) {
             if (!cacheCommitted) event("phase=refresh outcome=cancelled")
             throw exception

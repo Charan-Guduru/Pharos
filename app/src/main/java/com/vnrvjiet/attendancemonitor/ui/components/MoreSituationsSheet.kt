@@ -7,7 +7,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -27,10 +27,11 @@ data class SituationItem(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MoreSituationsSheet(
-    onStatusSelected: (AttendanceStatus) -> Unit,
-    onMarkWholeDay: (AttendanceStatus) -> Unit,
+    onStatusSelected: (AttendanceStatus, String) -> Unit,
+    initialRemarks: String,
     onDismiss: () -> Unit
 ) {
+    var remarks by remember { mutableStateOf(initialRemarks) }
     val situations = listOf(
         SituationItem("Holiday", Icons.Default.Celebration, Color(0xFF2196F3), AttendanceStatus.HOLIDAY),
         SituationItem("Class Cancelled", Icons.Default.EventBusy, Color(0xFFEF5350), AttendanceStatus.CLASS_CANCELLED),
@@ -67,55 +68,23 @@ fun MoreSituationsSheet(
             
             Spacer(modifier = Modifier.height(16.dp))
 
+            OutlinedTextField(
+                value = remarks,
+                onValueChange = { remarks = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Remarks (optional)") }
+            )
+
             situations.forEach { situation ->
                 SituationButton(
                     item = situation,
                     onClick = {
-                        onStatusSelected(situation.status)
+                        onStatusSelected(situation.status, remarks)
                         onDismiss()
                     }
                 )
             }
 
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 16.dp),
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-            )
-
-            Text(
-                text = "Whole Day Actions", 
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary
-            )
-            Text(
-                text = "Apply attendance to every period in the current day.", 
-                color = MaterialTheme.colorScheme.onSurfaceVariant, 
-                style = MaterialTheme.typography.bodySmall
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            ActionRowButton(
-                label = "Mark Entire Day as Holiday",
-                icon = Icons.Default.DateRange,
-                color = Color(0xFF2196F3),
-                onClick = {
-                    onMarkWholeDay(AttendanceStatus.HOLIDAY)
-                    onDismiss()
-                }
-            )
-
-            ActionRowButton(
-                label = "Mark Entire Day as Absent",
-                icon = Icons.Default.EventBusy,
-                color = Color(0xFFEF5350),
-                onClick = {
-                    onMarkWholeDay(AttendanceStatus.ABSENT)
-                    onDismiss()
-                }
-            )
-            
             Spacer(modifier = Modifier.height(16.dp))
             Button(
                 onClick = onDismiss,

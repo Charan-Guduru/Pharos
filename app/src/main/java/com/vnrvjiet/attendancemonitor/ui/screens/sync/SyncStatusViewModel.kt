@@ -70,7 +70,8 @@ class SyncStatusViewModel(application: Application) : AndroidViewModel(applicati
             settingsRepo.showAttendancePercentage,
             db.eduPrimeAttendanceDao().getAllAttendance(),
             settingsRepo.dailyAttendanceBaseline,
-            db.subjectMappingDao().getAllMappings()
+            db.subjectMappingDao().getAllMappings(),
+            db.semesterDao().observeState().map { it?.generation ?: 0L }
         )
     ) { params ->
         val manual = params[0] as Long
@@ -85,7 +86,7 @@ class SyncStatusViewModel(application: Application) : AndroidViewModel(applicati
 
         val mappingMap = mappings.associate { it.subjectCode to it.subjectName }
 
-        val dailyChanges = if (baseline?.day == day) {
+        val dailyChanges = if (baseline?.day == day && baseline.generation == params[9] as Long) {
             baseline.changesFor(day, current).map { curr ->
                 val totals = baseline.totals.getValue(curr.subjectCode)
                 DailyChange(
@@ -162,7 +163,11 @@ class SyncStatusViewModel(application: Application) : AndroidViewModel(applicati
                 when (val outcome = syncRepo.performSync(SyncSource.MANUAL)) {
                     is SyncOutcome.Success -> _navigateToSetup.value = outcome.hasMissingMappings
                     is SyncOutcome.Failed -> _error.value = outcome.category.message
-                    is SyncOutcome.Skipped -> _error.value = "A synchronization is already in progress."
+                    is SyncOutcome.Skipped -> _error.value = when (outcome.reason) {
+                        SyncSkipReason.SEMESTER_REVIEW -> "Review the possible semester change to continue."
+                        SyncSkipReason.INCOMPLETE_SUBJECT_SET -> "The EduPrime subject list is incomplete or still changing. The previous attendance was kept."
+                        else -> "A synchronization is already in progress."
+                    }
                 }
             } finally {
                 _isSyncing.value = false

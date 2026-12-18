@@ -44,6 +44,9 @@ interface NotificationDao {
     @Delete
     suspend fun deleteNotification(notification: NotificationEntity)
 
+    @Query("UPDATE notifications SET isRead = 1 WHERE type IN ('VERIFIED', 'MISMATCH', 'EDUPRIME_UPDATE')")
+    suspend fun resolveSemesterNotifications()
+
     @Query("DELETE FROM notifications")
     suspend fun deleteAll()
 }

@@ -10,15 +10,15 @@ Pharos solves the problem of unreliable attendance tracking by bridging the gap 
 
 ### Attendance Management
 *   **Class-Level Tracking**: Mark attendance for individual periods as **Present**, **Absent**, or **Bunk**.
-*   **Special Situations**: Dedicated states for **Sports Event**, **College Event**, **Hackathon**, and **Volunteer** activities.
-*   **Whole-Day Actions**: Quickly mark an entire day as a **Holiday** or **Absent** without affecting class-level flexibility.
-*   **Preview Mode**: View and edit attendance for any day of the week via the dashboard's weekday selector.
+*   **Special Situations**: Record Sports, College Event, Hackathon, Volunteer and other available statuses with optional remarks.
+*   **Whole-Day Actions**: On the Dashboard, choose **Absent All Day** or **Holiday All Day** and review the date and period count before confirming. The review lists eligible changes, replaceable records and protected records. Verified attendance, special situations, records with remarks and existing duplicate records are protected. Holiday contributes no attendance units.
+*   **Preview Mode**: View and edit attendance for any day of the week via the Dashboard weekday selector.
 
-### Leave Forecast V2
-*   **Multi-Date Absence Planner**: Select multiple individual or consecutive future dates on a Sunday-first calendar.
-*   **Predictive Analysis**: Forecasts your future attendance percentage based on your actual timetable.
-*   **Assumed Attendance**: Intelligently assumes you will attend every unselected future class before and around your planned leave.
-*   **Non-Destructive**: Purely hypothetical calculations that never modify your actual database records.
+### Leave Forecast
+*   Select one or more dates on the calendar. A newly selected date starts as a whole-day absence. Choose a date to adjust individual eligible periods or use **Select All** and **Clear All** for that date. Schedule-only events can appear for context.
+*   The forecast starts with valid cached EduPrime totals and assumes attendance for unselected eligible periods through the last selected date. It skips finished periods, periods already covered by the cache date and time, and periods with a local record. Archived and non-attendance periods contribute no units.
+*   Laboratories and other extended periods use the duration rule below. Overall percentages use total attended and conducted units. A subject with zero conducted units shows no current percentage. Affected subjects show current and projected results, with a warning below the existing 75% minimum.
+*   The forecast does not write attendance, request synchronization or send notifications.
 
 ### Intelligent Synchronization
 *   **Smart Sync**: Startup, foreground return, and validated reconnects check the latest manual, foreground, or worker success. Automatic sync skips when that success is no more than 15 minutes old. Manual sync can still refresh on demand.
@@ -27,15 +27,37 @@ Pharos solves the problem of unreliable attendance tracking by bridging the gap 
 *   **Daily Comparison**: Sync Status clears the previous comparison at local day rollover, including offline, and uses the last valid cache as the new baseline. **Attendance Changes** compares two portal readings. It cannot date individual changes across an offline gap. Dismissing a comparison preserves the separate verification snapshot and attendance history.
 
 ### Statistics & Analysis
-*   **Overall Summary**: Real-time percentage tracking with "Safe Leave" and "Classes Needed" calculations.
+*   **Overall Summary**: Cached EduPrime totals power "Safe Leave" and "Classes Needed". Local absent and holiday period counts update separately as you record attendance.
 *   **Threshold Awareness**: Clear visual indicators for the 75% danger threshold and 80% safety target.
 *   **Subject Breakdown**: Detailed per-subject statistics including raw counts and risk levels.
+
+### Semester Changes
+* If a validated response reports a different semester ID, Pharos asks you to review the proposed semester change. When the portal supplies no usable ID, a subject list with both additions and removals requires review. An unchanged list or an addition alone does not trigger a transition. A smaller or inconsistent list leaves the last valid cache in place.
+* Compare the two subject lists before choosing **Start New Semester**. Use **Review Later** if EduPrime is still changing its data. The existing semester stays active, and the same proposal can be reopened from **System Sync**.
+* Starting a new semester archives the prior timetable, subject names and codes, verification snapshots, and cumulative totals. Previous attendance records remain in **History**. Dashboard, Statistics, and Leave Forecast switch to the new semester. Set up its timetable manually, with screenshot review, or by importing JSON. Existing credentials and preferences are retained.
+
+### Timetable Setup
+* The start and end pickers retain the hour wheel and AM/PM. Minutes default to **00** and **40**. Use **Edit Minutes** for **00–59**. A selected custom minute stays available when returning to common minutes.
+* Manual subjects and events that start before **09:00 AM** or after **06:00 PM** require confirmation. Screenshot review flags affected periods, and JSON import presents one review for the batch. Imported times are kept as supplied.
+* A new period starts at the latest valid end time on the selected day in the active semester, including schedule-only events. It defaults to one hour. Empty days start at **09:00 AM**. If an hour would cross midnight, choose a valid end time or adjust the start. Editing a period keeps its saved times.
+* Use the trash icon beside a period and confirm **Delete Period**. A period with no attendance records is deleted. A period with attendance is removed from the active schedule and kept in History with its subject name, status, and verification details. **Copy Mon** asks before replacing a day and applies the same history protection. Neither action changes EduPrime totals.
+
+### Import a Timetable Screenshot
+
+* In **Timetable Setup → Import Screenshot**, pick an image that includes the weekday labels and time headers. On-device ML Kit reads the text. The importer uses the header clocks and visible grid lines to reconstruct periods, including multi-column classes and a Lunch cell shared by several days.
+* **Scan Summary** shows detected days, columns, entries and unresolved mappings. Correct a missing or inaccurate time column once to update the linked periods. A period spanning several columns uses their full time range.
+* **Resolve Subjects** groups repeated labels. Pharos uses active subject codes, names, unique abbreviations and previously confirmed aliases from the same semester. Ambiguous electives, lab alternatives and possible activities ask for a choice. Choose one applicable subject, a custom schedule-only event, or **Ignore**. Clear Lunch and break labels are schedule-only. Confirmed subject aliases are remembered on this device after a successful import.
+* **Review Timetable** shows each day’s periods and scanned labels. Filter by unresolved subjects, timing issues or overlaps. Edit an individual period, add a missing one, or remove an incorrect one. Unusual hours are warnings. Invalid times, unresolved entries and overlapping periods require correction before import.
+* Review which days will change before saving. Adding keeps existing periods when the schedules do not overlap. Replacing the affected days preserves their recorded attendance in History. Other days remain scheduled.
+* Blurry, cropped or borderless images may need header or period corrections. Include the whole header and use a straight, readable screenshot when possible. The importer does not estimate missing clock values or lab durations from the subject text. Inspect short OCR labels such as elective numbers against the original before importing.
+
+The instrumentation suite includes the supplied college timetable PNG and rendered variations. The source image lists **OE-II** on Monday and Saturday.
 
 ### Data & Security
 *   **Offline-First**: All data is stored locally in a Room database and is fully accessible without an internet connection.
 *   **Data Preservation**: Explicit database migration strategy ensures that app updates never result in data loss.
 *   **Credential Protection**: Login credentials are encrypted using the Android Keystore and protected by biometric authentication.
-*   **Backup & Restore**: Export and import your entire attendance state as a secure JSON file.
+*   **Backup & Restore**: Export a JSON backup containing active and archived semesters, timetable associations, schedule-only periods, and attendance history. Version 3 restores the full record graph. Versions 1 and 2 remain importable, but their omitted fields cannot be recovered. Existing active data is archived before a restore replaces the active semester. Keep exported files private.
 
 ### Update System
 *   **GitHub Releases**: Uses official GitHub repository (Charan-Guduru/Pharos) as the authoritative update source.
@@ -70,19 +92,15 @@ graph TD
 
 ## Verification Engine & Transparency
 
-Pharos uses an advanced snapshot-anchored delta comparison system to verify attendance against EduPrime.
-When a verification notification is tapped, users are taken to the History screen where they can expand any record to view:
-*   **Pharos Record**: The locally chosen state (e.g., Present, Absent).
-*   **Verification Result**: `Verified`, `Pending`, or `Mismatch`.
-*   **Reasoning**: A human-readable explanation based directly on the tracked mathematical delta (e.g., "Portal attendance increased (+1), confirming your record").
+Expand a record in **History** to see the recorded attendance status, a special situation when present, and any saved remarks. Verification has its own status and explanation. Verification updates preserve the recorded status and remarks, including records available from earlier semesters and Backup v3.
 
-| Status | Meaning | Verification Rule |
-| :--- | :--- | :--- |
-| **PRESENT** | Attended the class. | Verified if portal count increases. |
-| **ABSENT** | Missed the class. | Results in Mismatch if portal count increases. |
-| **BUNK** | Deliberately skipped. | Verified if portal count does not increase. |
-| **HOLIDAY** | College was closed. | Does not affect attendance counts. |
-| **SPECIAL** | Sports, Event, etc. | Verified only if portal grants attendance. |
+| Verification | Meaning |
+| :--- | :--- |
+| **Pending** | The portal has yet to reflect the period, or it has yet to be checked. |
+| **Verified** | The observed portal changes support the recorded attendance units. |
+| **Mismatch** | The observed portal changes conflict with the recorded attendance units. |
+| **Unverifiable** | Available totals cannot isolate this period, or it cannot be checked against the active timetable. |
+| **Not required** | Holidays and cancelled classes require no attendance verification. |
 
 ### Attendance Units
 Pharos calculates "Attendance Units" based on timetable duration:
@@ -126,6 +144,11 @@ The APK will be generated at: `app/build/outputs/apk/debug/app-debug.apk`
 *   **Phase A.1**: Unified sync coordination, corrected the automatic sync timestamp, and protected cached attendance against invalid portal responses.
 *   **Phase A.2**: Added background network validation, bounded retries, actionable deduplicated alerts, and privacy-safe `PharosSync` diagnostics.
 *   **Phase A.3**: Added local-calendar rollover and an independent daily comparison baseline, with recovery from the last valid cache.
+*   **Phase B**: Added confirmed semester transitions, preserved historical attendance, isolated the active timetable and statistics, and added semester-aware backup version 3. Room schema 9 keeps existing subjects and timetable IDs, and the upgrade path from schema 7 copies and checks attendance before replacing the old tables.
+*   **Phase D**: Added common-minute selection with full-minute editing, unusual-start confirmation and import review, and next-period defaults based on the active timetable.
+*   **Phase D hotfix**: Restored period removal with confirmation and history preservation, including periods replaced by **Copy Mon**.
+*   **Phase C**: Added per-period selections to multi-date Leave Forecast, transactional whole-day Absent and Holiday actions with conflict review, and separate recorded reasons, remarks and verification in History.
+*   **Screenshot timetable import**: Reconstructed clock columns and merged cells on-device, added semester-scoped abbreviation mapping and focused review, and made timetable import atomic with history-safe replacement.
 
 *   **v1.0.8**: Added detailed attendance verification history and resolved `PRESENT` false-verification edge cases.
 *   **v1.0.7**: Calendar UI polish, Sunday-first ordering, and refined multi-date UX.
@@ -141,9 +164,6 @@ The APK will be generated at: `app/build/outputs/apk/debug/app-debug.apk`
 *   **Release versioning**: Update the Gradle version name and increment the version code together when preparing a release candidate. The updater reads GitHub release metadata and recognizes a numeric version code in parentheses in the release title or tag. This development phase does not publish an update or change release metadata.
 *   The bundled `app/release/output-metadata.json` describes an older `1.0.7` artifact and is not the current source version.
 *   **Major Capabilities**: Full sync, Leave Forecast V2, In-place Updates, Verification Engine.
-
-## Known Limitations
-*   Non-attendance subjects without codes currently cannot be added to the timetable.
 
 ---
 *Pharos is maintained as a living project. Documentation is updated with every implementation task.*

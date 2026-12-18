@@ -25,5 +25,6 @@ data class TimetableEntryEntity(
     val endTime: String,
     val subjectId: Long?,
     val customName: String? = null,
-    val isAttendanceTracked: Boolean = true
+    val isAttendanceTracked: Boolean = true,
+    val archiveId: Long? = null
 )

@@ -9,10 +9,9 @@ import com.vnrvjiet.attendancemonitor.data.local.entity.SubjectEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.SubjectMappingEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.TimetableEntryEntity
 import com.vnrvjiet.attendancemonitor.data.model.AttendanceStatus
-import com.vnrvjiet.attendancemonitor.data.model.VerificationState
+import com.vnrvjiet.attendancemonitor.data.model.AttendanceRules
+import com.vnrvjiet.attendancemonitor.data.repository.VerificationEvidence
 import com.vnrvjiet.attendancemonitor.data.repository.RoomAttendanceRepository
-import com.vnrvjiet.attendancemonitor.data.repository.RoomSubjectRepository
-import com.vnrvjiet.attendancemonitor.data.repository.RoomTimetableRepository
 import kotlinx.coroutines.flow.*
 import java.text.SimpleDateFormat
 import java.util.*
@@ -29,13 +28,14 @@ data class HistoryItem(
     val entry: TimetableEntryEntity,
     val subject: SubjectEntity?,
     val formattedDate: String
-)
+) {
+    internal val verificationLabel: String
+        get() = VerificationEvidence.label(record, AttendanceRules.eligible(entry, subject))
+}
 
 class HistoryViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getDatabase(application)
     private val attendanceRepo = RoomAttendanceRepository(db.attendanceDao())
-    private val timetableRepo = RoomTimetableRepository(db.timetableDao())
-    private val subjectRepo = RoomSubjectRepository(db.subjectDao())
 
     private val dateFormatter = SimpleDateFormat("dd MMM, yyyy", Locale.getDefault())
 
@@ -44,8 +44,8 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
 
     val uiState: StateFlow<HistoryUiState> = combine(
         attendanceRepo.getAllRecords(),
-        timetableRepo.getAllTimetableEntries(),
-        subjectRepo.getAllSubjects(),
+        db.timetableDao().observeHistoryTimetable(),
+        db.subjectDao().observeHistorySubjects(),
         db.subjectMappingDao().getAllMappings(),
         _searchQuery,
         _activeFilter
@@ -66,25 +66,20 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
                 val entry = timetable.find { it.id == record.timetableEntryId }
                 if (entry != null) {
                     val subject = if (entry.subjectId != null) subjects.find { it.id == entry.subjectId } else null
-                    val mappedName = if (subject != null) mappingMap[subject.subjectCode] ?: subject.subjectName else entry.customName ?: "Unknown Event"
+                    val mappedName = if (subject != null) (if (subject.archiveId == null) mappingMap[subject.subjectCode] else null) ?: subject.subjectName else entry.customName ?: "Unknown Event"
                     
                     // Apply Search
                     if (query.isNotEmpty() && !mappedName.contains(query, ignoreCase = true)) {
                         return@mapNotNull null
                     }
                     
-                    // Apply Filter
-                    if (!matchesFilter(record, filter)) {
-                        return@mapNotNull null
-                    }
-
                     val mappedSubject = subject?.copy(subjectName = mappedName)
                     HistoryItem(
                         record = record,
                         entry = entry,
                         subject = mappedSubject,
                         formattedDate = dateFormatter.format(Date(record.date))
-                    )
+                    ).takeIf { matchesFilter(it, filter) }
                 } else null
             }
             
@@ -105,16 +100,13 @@ class HistoryViewModel(application: Application) : AndroidViewModel(application)
         initialValue = HistoryUiState()
     )
 
-    private fun matchesFilter(record: AttendanceRecordEntity, filter: String): Boolean {
+    private fun matchesFilter(item: HistoryItem, filter: String): Boolean {
         return when (filter) {
             "All" -> true
-            "Present" -> record.status == AttendanceStatus.PRESENT
-            "Absent" -> record.status == AttendanceStatus.ABSENT
-            "Bunk" -> record.status == AttendanceStatus.BUNK
-            "Pending" -> record.verificationState == VerificationState.PENDING
-            "Verified" -> record.verificationState == VerificationState.VERIFIED
-            "Mismatch" -> record.verificationState == VerificationState.MISMATCH
-            else -> true
+            "Present" -> item.record.status == AttendanceStatus.PRESENT
+            "Absent" -> item.record.status == AttendanceStatus.ABSENT
+            "Bunk" -> item.record.status == AttendanceStatus.BUNK
+            else -> item.verificationLabel == filter
         }
     }
 

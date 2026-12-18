@@ -2,172 +2,156 @@ package com.vnrvjiet.attendancemonitor.data.repository
 
 import androidx.room.withTransaction
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 import com.vnrvjiet.attendancemonitor.data.local.AppDatabase
-import com.vnrvjiet.attendancemonitor.data.local.entity.AttendanceRecordEntity
-import com.vnrvjiet.attendancemonitor.data.local.entity.SubjectEntity
-import com.vnrvjiet.attendancemonitor.data.local.entity.TimetableEntryEntity
+import com.vnrvjiet.attendancemonitor.data.local.entity.*
 import com.vnrvjiet.attendancemonitor.data.model.*
-import kotlinx.coroutines.flow.first
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import kotlinx.coroutines.CancellationException
 
 class BackupRepository(
     private val database: AppDatabase,
     private val settingsRepo: SettingsRepository
 ) {
     private val gson = Gson()
-    private val subjectDao = database.subjectDao()
-    private val timetableDao = database.timetableDao()
-    private val attendanceDao = database.attendanceDao()
-    private val mappingDao = database.subjectMappingDao()
+    private val subjects = database.subjectDao()
+    private val timetable = database.timetableDao()
+    private val attendance = database.attendanceDao()
+    private val mappings = database.subjectMappingDao()
+    private val semesters = database.semesterDao()
 
-    suspend fun createBackupJson(): String {
-        val subjects = subjectDao.getAllSubjects().first()
-        val timetable = timetableDao.getAllTimetableEntries().first()
-        val attendance = attendanceDao.getAllRecords().first()
-        val mappings = mappingDao.getAllMappings().first()
-
-        val portableTimetable = timetable.map { entry ->
-            val subject = subjects.find { it.id == entry.subjectId }
-            PortableTimetableEntry(
-                dayOfWeek = entry.dayOfWeek,
-                startTime = entry.startTime,
-                endTime = entry.endTime,
-                subjectCode = subject?.subjectCode ?: "UNKNOWN",
-                subjectName = subject?.subjectName ?: subject?.subjectCode ?: "Unknown"
-            )
-        }
-
-        val portableAttendance = attendance.map { record ->
-            val entry = timetable.find { it.id == record.timetableEntryId }
-            val subject = subjects.find { it.id == entry?.subjectId }
-            PortableAttendanceRecord(
-                date = record.date,
-                dayOfWeek = entry?.dayOfWeek ?: 0,
-                startTime = entry?.startTime ?: "",
-                subjectCode = subject?.subjectCode ?: "UNKNOWN",
-                status = record.status,
-                syncStatus = record.syncStatus,
-                remarks = record.remarks,
-                lastModified = record.lastModified
-            )
-        }
-
+    suspend fun createBackupJson(): String = database.withTransaction {
+        val savedSubjects = subjects.getBackupSubjects()
+        val savedTimetable = timetable.getBackupTimetable()
+        val byId = savedSubjects.associateBy { it.id }
         val backup = BackupData(
-            version = 2,
+            version = 3,
             createdAt = System.currentTimeMillis(),
-            subjectMappings = mappings,
+            subjectMappings = mappings.getAllMappingsList(),
             settings = AppSettingsBackup(
-                autoSync = settingsRepo.autoSync.first(),
-                attendanceAlerts = settingsRepo.attendanceAlerts.first(),
-                milestoneAlerts = settingsRepo.milestoneAlerts.first(),
-                mismatchAlerts = settingsRepo.mismatchAlerts.first(),
-                theme = settingsRepo.theme.first(),
-                username = settingsRepo.getUsername(),
-                dob = settingsRepo.getDob()
+                settingsRepo.autoSync.value, settingsRepo.attendanceAlerts.value, settingsRepo.milestoneAlerts.value,
+                settingsRepo.mismatchAlerts.value, settingsRepo.theme.value, settingsRepo.getUsername(), settingsRepo.getDob()
             ),
-            portableTimetable = portableTimetable,
-            portableAttendanceHistory = portableAttendance
+            subjects = savedSubjects,
+            timetable = savedTimetable,
+            attendanceHistory = attendance.getAllRecordsList(),
+            portableTimetable = savedTimetable.filter { it.archiveId == null }.map { entry ->
+                val subject = byId[entry.subjectId]
+                PortableTimetableEntry(entry.dayOfWeek, entry.startTime, entry.endTime, subject?.subjectCode.orEmpty(),
+                    subject?.subjectName ?: entry.customName.orEmpty(), entry.isAttendanceTracked)
+            },
+            semesterArchives = semesters.getArchives(),
+            portalAttendance = database.eduPrimeAttendanceDao().getAllAttendanceList(),
+            verificationSnapshots = database.attendanceSnapshotDao().getAllSnapshotsList(),
+            portalSemesterId = semesters.getState()?.portalId
         )
-        return gson.toJson(backup)
+        gson.toJson(backup)
     }
 
     suspend fun restoreFromJson(json: String): Result<Unit> {
         return try {
-            val backup = gson.fromJson(json, BackupData::class.java)
-            
-            // Validation
-            if (backup.version > 2) {
-                return Result.failure(Exception("Unknown backup version: ${backup.version}"))
-            }
-            
-            // Set flag to suppress spam notifications
-            settingsRepo.isRestoringBackup = true
-            
-            database.withTransaction {
-                // Clear existing data
-                attendanceDao.clearAllRecords()
-                timetableDao.deleteAll()
-                mappingDao.deleteAll()
-                subjectDao.deleteAll()
-
-                // 1. Restore Mappings
-                mappingDao.insertAll(backup.subjectMappings)
-
-                if (backup.version == 1) {
-                    // Version 1 Import (ID dependent)
-                    subjectDao.insertSubjects(backup.subjects ?: emptyList())
-                    timetableDao.insertTimetableEntries(backup.timetable ?: emptyList())
-                    backup.attendanceHistory?.forEach { attendanceDao.insertRecord(it) }
-                } else {
-                    // Version 2 Import (Portable)
-                    val timetableLookup = mutableMapOf<String, Long>() // Key: "day_start_code"
-                    val subjectCodeToId = mutableMapOf<String, Long>()
-
-                    // A. Restore Subjects & Timetable
-                    backup.portableTimetable?.forEach { pt ->
-                        // Find or Create Subject
-                        val subjectId = subjectCodeToId.getOrPut(pt.subjectCode) {
-                            subjectDao.insertSubject(
-                                SubjectEntity(
-                                    subjectCode = pt.subjectCode,
-                                    subjectName = pt.subjectName,
-                                    facultyName = "",
-                                    roomNumber = "",
-                                    color = 0xFF2196F3.toInt(),
-                                    isAttendanceSubject = true
-                                )
-                            )
+            val raw = JsonParser.parseString(json).asJsonObject
+            val backup = gson.fromJson(raw, BackupData::class.java)
+            require(backup.version in 1..3) { "Unsupported backup version." }
+            val restoredSettings = requireNotNull(backup.settings) { "Backup settings are missing." }
+            SyncRepository.coordinator.withExclusiveAccess {
+                settingsRepo.isRestoringBackup = true
+                try {
+                    database.withTransaction {
+                        val generation = semesters.getState()?.generation ?: 0L
+                        SemesterRepository(database).archiveActive(System.currentTimeMillis())
+                        when (backup.version) {
+                            1, 3 -> {
+                                val rawEntries = raw.getAsJsonArray("timetable")
+                                val entries = requireNotNull(backup.timetable).mapIndexed { index, entry ->
+                                    if (backup.version == 1 && !rawEntries[index].asJsonObject.has("isAttendanceTracked")) {
+                                        entry.copy(isAttendanceTracked = entry.subjectId != null)
+                                    } else entry
+                                }
+                                restoreGraph(requireNotNull(backup.subjects), entries, requireNotNull(backup.attendanceHistory),
+                                    if (backup.version == 3) requireNotNull(backup.semesterArchives) else emptyList())
+                            }
+                            2 -> restorePortable(backup)
                         }
-
-                        val entryId = timetableDao.insertTimetableEntry(
-                            TimetableEntryEntity(
-                                dayOfWeek = pt.dayOfWeek,
-                                startTime = pt.startTime,
-                                endTime = pt.endTime,
-                                subjectId = subjectId
-                            )
-                        )
-                        
-                        val key = "${pt.dayOfWeek}_${pt.startTime}_${pt.subjectCode}"
-                        timetableLookup[key] = entryId
+                        mappings.insertAll(backup.subjectMappings)
+                        database.eduPrimeAttendanceDao().syncAttendance(backup.portalAttendance.orEmpty())
+                        database.attendanceSnapshotDao().updateSnapshot(backup.verificationSnapshots.orEmpty())
+                        semesters.saveState(SemesterStateEntity(generation = generation + 1, portalId = backup.portalSemesterId))
+                        database.notificationDao().resolveSemesterNotifications()
                     }
-
-                    // B. Restore Attendance History
-                    backup.portableAttendanceHistory?.forEach { pa ->
-                        val key = "${pa.dayOfWeek}_${pa.startTime}_${pa.subjectCode}"
-                        val timetableEntryId = timetableLookup[key]
-                        
-                        if (timetableEntryId != null) {
-                            attendanceDao.insertRecord(
-                                AttendanceRecordEntity(
-                                    date = pa.date,
-                                    timetableEntryId = timetableEntryId,
-                                    status = pa.status,
-                                    syncStatus = pa.syncStatus,
-                                    remarks = pa.remarks,
-                                    lastModified = pa.lastModified
-                                )
-                            )
-                        }
+                    if (settingsRepo.getUsername().isEmpty() && restoredSettings.username.isNotBlank()) {
+                        settingsRepo.saveCredentials(restoredSettings.username, "", restoredSettings.dob)
                     }
+                    settingsRepo.setAutoSync(restoredSettings.autoSync)
+                    settingsRepo.setAttendanceAlerts(restoredSettings.attendanceAlerts)
+                    settingsRepo.setMilestoneAlerts(restoredSettings.milestoneAlerts)
+                    settingsRepo.setMismatchAlerts(restoredSettings.mismatchAlerts)
+                    settingsRepo.setTheme(restoredSettings.theme)
+                } finally {
+                    settingsRepo.isRestoringBackup = false
                 }
-
-                // Restore settings
-                settingsRepo.saveCredentials(backup.settings.username, "", backup.settings.dob)
-                settingsRepo.setAutoSync(backup.settings.autoSync)
-                settingsRepo.setAttendanceAlerts(backup.settings.attendanceAlerts)
-                settingsRepo.setMilestoneAlerts(backup.settings.milestoneAlerts)
-                settingsRepo.setMismatchAlerts(backup.settings.mismatchAlerts)
-                settingsRepo.setTheme(backup.settings.theme)
             }
-            // Clear flag
-            settingsRepo.isRestoringBackup = false
             Result.success(Unit)
-        } catch (e: Exception) {
-            settingsRepo.isRestoringBackup = false
-            Result.failure(e)
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            Result.failure(exception)
+        }
+    }
+
+    private suspend fun restoreGraph(
+        savedSubjects: List<SubjectEntity>,
+        savedTimetable: List<TimetableEntryEntity>,
+        records: List<AttendanceRecordEntity>,
+        archives: List<SemesterArchiveEntity>
+    ) {
+        require(archives.distinctBy { it.id }.size == archives.size)
+        require(savedSubjects.distinctBy { it.id }.size == savedSubjects.size)
+        require(savedTimetable.distinctBy { it.id }.size == savedTimetable.size)
+        val archiveIds = archives.associate { it.id to semesters.insertArchive(it.copy(id = 0)) }
+        val subjectArchive = savedSubjects.associate { it.id to it.archiveId }
+        val subjectIds = savedSubjects.associate { subject ->
+            subject.id to subjects.insertSubject(subject.copy(id = 0, archiveId = subject.archiveId?.let(archiveIds::getValue)))
+        }
+        val entryIds = savedTimetable.associate { entry ->
+            require(entry.subjectId == null || subjectArchive[entry.subjectId] == entry.archiveId) {
+                "A timetable entry references a different semester."
+            }
+            entry.id to timetable.insertTimetableEntry(entry.copy(
+                id = 0, subjectId = entry.subjectId?.let(subjectIds::getValue),
+                archiveId = entry.archiveId?.let(archiveIds::getValue)
+            ))
+        }
+        records.forEach { record ->
+            val verificationState = record.verificationState as VerificationState?
+            attendance.insertRecord(record.copy(
+                id = 0,
+                timetableEntryId = entryIds.getValue(record.timetableEntryId),
+                verificationState = verificationState ?: VerificationState.PENDING
+            ))
+        }
+    }
+
+    private suspend fun restorePortable(backup: BackupData) {
+        val subjectIds = mutableMapOf<String, Long>()
+        val entryIds = mutableMapOf<Triple<Int, String, String>, MutableList<Long>>()
+        for (entry in requireNotNull(backup.portableTimetable)) {
+            val scheduleOnly = entry.subjectCode.isBlank() || entry.subjectCode.equals("UNKNOWN", ignoreCase = true)
+            val subjectId = if (scheduleOnly) null else subjectIds.getOrPut(entry.subjectCode) {
+                subjects.insertSubject(SubjectEntity(subjectCode = entry.subjectCode, subjectName = entry.subjectName,
+                    facultyName = "", roomNumber = "", color = 0xFF2196F3.toInt(), isAttendanceSubject = true))
+            }
+            val entryId = timetable.insertTimetableEntry(TimetableEntryEntity(
+                dayOfWeek = entry.dayOfWeek, startTime = entry.startTime, endTime = entry.endTime,
+                subjectId = subjectId, customName = if (scheduleOnly) entry.subjectName else null,
+                isAttendanceTracked = !scheduleOnly && entry.isAttendanceTracked != false
+            ))
+            entryIds.getOrPut(Triple(entry.dayOfWeek, entry.startTime, entry.subjectCode)) { mutableListOf() }.add(entryId)
+        }
+        for (record in requireNotNull(backup.portableAttendanceHistory)) {
+            val entry = entryIds[Triple(record.dayOfWeek, record.startTime, record.subjectCode)]?.singleOrNull()
+            require(entry != null) { "This backup contains an attendance record without a unique timetable period." }
+            attendance.insertRecord(AttendanceRecordEntity(date = record.date, timetableEntryId = entry,
+                status = record.status, syncStatus = record.syncStatus, remarks = record.remarks, lastModified = record.lastModified))
         }
     }
 }

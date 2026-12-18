@@ -21,7 +21,8 @@ internal data class DailyAttendanceTotals(val attended: Int, val conducted: Int)
 internal data class DailyAttendanceBaseline(
     val day: AttendanceDay,
     val cacheTimestamp: Long,
-    val totals: Map<String, DailyAttendanceTotals>
+    val totals: Map<String, DailyAttendanceTotals>,
+    val generation: Long = 0
 ) {
     fun changesFor(day: AttendanceDay, cache: List<EduPrimeAttendanceEntity>): List<EduPrimeAttendanceEntity> {
         if (this.day != day || cache.timestamp() <= cacheTimestamp) return emptyList()

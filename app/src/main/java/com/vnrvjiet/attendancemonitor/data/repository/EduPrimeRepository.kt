@@ -2,7 +2,6 @@ package com.vnrvjiet.attendancemonitor.data.repository
 
 import com.google.gson.JsonParseException
 import com.google.gson.stream.MalformedJsonException
-import com.vnrvjiet.attendancemonitor.data.model.EduPrimeAttendanceRecord
 import com.vnrvjiet.attendancemonitor.data.model.LoginResult
 import com.vnrvjiet.attendancemonitor.data.remote.EduPrimeApi
 import com.vnrvjiet.attendancemonitor.data.remote.SessionCookieJar
@@ -108,7 +107,7 @@ class EduPrimeRepository {
         }
     }
 
-    suspend fun fetchAttendance(user: String, pass: String, dob: String): List<EduPrimeAttendanceRecord> {
+    internal suspend fun fetchAttendance(user: String, pass: String, dob: String): PortalSemesterAttendance {
         var authenticated = false
         try {
             cookieJar.clear()
@@ -133,7 +132,10 @@ class EduPrimeRepository {
             val response = attendanceResponse.body() ?: throw SyncException(SyncFailure.INVALID_RESPONSE)
             if (response.status != 1) throw SyncException(SyncFailure.PORTAL)
 
-            return EduPrimeAttendanceParser.parse(response.data ?: throw SyncException(SyncFailure.INVALID_RESPONSE))
+            return PortalSemesterAttendance(
+                response.semesterId?.trim()?.takeIf { it.isNotEmpty() && it.lowercase() !in setOf("undefined", "null", "0") },
+                EduPrimeAttendanceParser.parse(response.data ?: throw SyncException(SyncFailure.INVALID_RESPONSE))
+            )
         } catch (exception: SocketTimeoutException) {
             throw SyncException(SyncFailure.TIMEOUT)
         } catch (exception: JsonParseException) {

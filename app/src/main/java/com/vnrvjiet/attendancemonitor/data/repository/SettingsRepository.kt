@@ -9,8 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-class SettingsRepository private constructor(context: Context) {
-    private val prefs = SecurePreferences.getPrefs(context)
+class SettingsRepository internal constructor(private val prefs: SharedPreferences) {
     
     companion object {
         @Volatile
@@ -18,7 +17,7 @@ class SettingsRepository private constructor(context: Context) {
 
         fun getInstance(context: Context): SettingsRepository {
             return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: SettingsRepository(context.applicationContext).also { INSTANCE = it }
+                INSTANCE ?: SettingsRepository(SecurePreferences.getPrefs(context.applicationContext)).also { INSTANCE = it }
             }
         }
     }

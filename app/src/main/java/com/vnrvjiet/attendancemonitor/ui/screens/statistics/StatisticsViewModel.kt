@@ -4,32 +4,21 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.vnrvjiet.attendancemonitor.data.local.AppDatabase
+import com.vnrvjiet.attendancemonitor.data.local.entity.EduPrimeAttendanceEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.TimetableEntryEntity
+import com.vnrvjiet.attendancemonitor.data.local.entity.SubjectEntity
+import com.vnrvjiet.attendancemonitor.data.local.entity.AttendanceRecordEntity
+import com.vnrvjiet.attendancemonitor.data.model.AttendanceRules
+import com.vnrvjiet.attendancemonitor.data.model.AttendanceStatus
+import kotlinx.coroutines.delay
+import java.time.ZoneId
 import com.vnrvjiet.attendancemonitor.data.repository.*
-import com.vnrvjiet.attendancemonitor.util.TimeUtils
 import kotlinx.coroutines.flow.*
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
-
-data class DailyForecastModel(
-    val date: Long,
-    val classCount: Int,
-    val isSunday: Boolean = false,
-    val isLeave: Boolean = false
-)
-
-data class LeaveForecastUiState(
-    val selectedDates: List<Long>,
-    val currentPercentage: Float,
-    val predictedPercentage: Float,
-    val totalClassesMissed: Int,
-    val change: Float,
-    val status: String,
-    val dailyBreakdown: List<DailyForecastModel> = emptyList()
-)
 
 data class StatisticsUiState(
     val overallPercentage: Float = 0f,
@@ -39,6 +28,8 @@ data class StatisticsUiState(
     val isLead: Boolean = true,
     val riskLevel: String = "SAFE",
     val lastSyncFormatted: String = "Never",
+    val localAbsences: Int = 0,
+    val localHolidays: Int = 0,
     val safeLeave75: Int = 0,
     val safeLeave80: Int = 0,
     val classesNeeded75: Int = 0,
@@ -60,7 +51,7 @@ data class SubjectStatUiModel(
 class StatisticsViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getDatabase(application)
     private val subjectRepo = RoomSubjectRepository(db.subjectDao())
-    private val timetableRepo = RoomTimetableRepository(db.timetableDao())
+    private val timetableRepo = RoomTimetableRepository(db)
     private val settingsRepo = SettingsRepository.getInstance(application)
     private val syncRepo = SyncRepository(
         EduPrimeRepository(),
@@ -72,159 +63,80 @@ class StatisticsViewModel(application: Application) : AndroidViewModel(applicati
         application
     )
 
-    private val _selectedDates = MutableStateFlow<Set<Long>>(emptySet())
-    val selectedDates = _selectedDates.asStateFlow()
+    private val selections = MutableStateFlow<Map<Long, LeaveSelection>>(emptyMap())
+    val selectedDates = selections.map { it.keys }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
 
     private val _showForecast = MutableStateFlow(false)
     val showForecast = _showForecast.asStateFlow()
 
     fun toggleForecastDate(date: Long) {
-        val current = _selectedDates.value.toMutableSet()
-        // We only care about the date part
-        val cal = Calendar.getInstance().apply { 
-            timeInMillis = date
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }
-        val normalizedDate = cal.timeInMillis
-
-        if (current.contains(normalizedDate)) {
-            current.remove(normalizedDate)
-        } else {
-            current.add(normalizedDate)
-        }
-        _selectedDates.value = current
+        selections.update { if (date in it) it - date else it + (date to LeaveSelection()) }
     }
 
-    fun clearForecastDates() {
-        _selectedDates.value = emptySet()
+    fun clearForecastDates() { selections.value = emptyMap() }
+
+    fun setShowForecast(show: Boolean) { _showForecast.value = show }
+
+    fun setAllPeriods(date: Long, selected: Boolean) {
+        selections.update { previous ->
+            if (date in previous) previous + (date to LeaveSelection(if (selected) null else emptySet())) else previous
+        }
     }
 
-    fun setShowForecast(show: Boolean) {
-        _showForecast.value = show
+    fun togglePeriod(date: Long, entryId: Long) {
+        val options = forecastState.value?.days?.find { it.date == date }?.periods.orEmpty()
+        if (options.none { it.id == entryId && it.selectable }) return
+        selections.update { previous ->
+            val selection = previous[date] ?: return@update previous
+            val selected = selection.periodIds ?: options.filter { it.selectable }.map { it.id }.toSet()
+            previous + (date to LeaveSelection(if (entryId in selected) selected - entryId else selected + entryId))
+        }
     }
 
-    val forecastState: StateFlow<LeaveForecastUiState?> = combine(
-        syncRepo.syncedAttendance,
-        timetableRepo.getAllTimetableEntries(),
-        subjectRepo.getAllSubjects(),
-        _selectedDates
-    ) { remoteData, timetable, subjects, leaveDates ->
-        if (remoteData.isEmpty() || leaveDates.isEmpty()) return@combine null
-
-        val sortedLeaveDates = leaveDates.toList().sorted()
-        val furthestLeaveDate = sortedLeaveDates.last()
-
-        val currentAttended = remoteData.sumOf { it.attendedClasses }
-        val currentConducted = remoteData.sumOf { it.conductedClasses }
-        val currentPercentage = if (currentConducted > 0) (currentAttended.toFloat() / currentConducted * 100) else 0f
-
-        val todayCal = Calendar.getInstance().apply {
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
+    private val forecastClock = flow {
+        while (true) {
+            emit(System.currentTimeMillis())
+            delay(30_000)
         }
-        val todayMillis = todayCal.timeInMillis
-        val currentMinutes = Calendar.getInstance().run { get(Calendar.HOUR_OF_DAY) * 60 + get(Calendar.MINUTE) }
-
-        var predictedAttended = currentAttended
-        var predictedConducted = currentConducted
-        var totalClassesMissed = 0
-        val dailyBreakdown = mutableListOf<DailyForecastModel>()
-
-        // Iterate through each day from today until furthestLeaveDate
-        val iterCal = Calendar.getInstance().apply { timeInMillis = todayMillis }
-        val finalCal = Calendar.getInstance().apply { timeInMillis = furthestLeaveDate }
-
-        while (!iterCal.after(finalCal)) {
-            val dayOfWeek = iterCal.get(Calendar.DAY_OF_WEEK)
-            val mappedDay = if (dayOfWeek == Calendar.SUNDAY) 7 else dayOfWeek - 1
-            val currentTime = iterCal.timeInMillis
-            val isToday = currentTime == todayMillis
-            val isLeaveDay = leaveDates.contains(currentTime)
-
-            if (mappedDay == 7) {
-                if (isLeaveDay) {
-                    dailyBreakdown.add(DailyForecastModel(currentTime, 0, isSunday = true, isLeave = true))
-                }
-            } else {
-                val dayEntries = timetable.filter { it.dayOfWeek == mappedDay }
-                var dayClassesMissed = 0
-
-                dayEntries.forEach { entry ->
-                    // For today, only count future classes
-                    val endMinutes = TimeUtils.parseTimeToMinutes(entry.endTime)
-                    if (!isToday || endMinutes > currentMinutes) {
-                        if (entry.isAttendanceTracked) {
-                            val subject = subjects.find { it.id == entry.subjectId }
-                            if (subject?.isAttendanceSubject == true) {
-                                val units = calculateAttendanceUnits(entry)
-                                predictedConducted += units
-                                
-                                if (isLeaveDay) {
-                                    // Explicitly selected leave date
-                                    totalClassesMissed += units
-                                    dayClassesMissed += units
-                                } else {
-                                    // Normal future day (assumed present)
-                                    predictedAttended += units
-                                }
-                            }
-                        }
-                    }
-                }
-                if (isLeaveDay) {
-                    dailyBreakdown.add(DailyForecastModel(currentTime, dayClassesMissed, isLeave = true))
-                }
-            }
-            iterCal.add(Calendar.DAY_OF_YEAR, 1)
-        }
-
-        val predictedPercentage = if (predictedConducted > 0) (predictedAttended.toFloat() / predictedConducted * 100) else 0f
-        val change = predictedPercentage - currentPercentage
-
-        LeaveForecastUiState(
-            selectedDates = sortedLeaveDates,
-            currentPercentage = currentPercentage,
-            predictedPercentage = predictedPercentage,
-            totalClassesMissed = totalClassesMissed,
-            change = change,
-            status = getStatusLabel(predictedPercentage),
-            dailyBreakdown = dailyBreakdown
-        )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
-
-    private fun calculateAttendanceUnits(entry: TimetableEntryEntity): Int {
-        val startMinutes = TimeUtils.parseTimeToMinutes(entry.startTime)
-        val endMinutes = TimeUtils.parseTimeToMinutes(entry.endTime)
-        val durationMinutes = endMinutes - startMinutes
-        return if (durationMinutes > 0) {
-            // Standard rule: 1 hour = 1 unit. 
-            // We round to the nearest hour to handle slight deviations if any, 
-            // but the prompt says 3-hour lab = 3 classes.
-            (durationMinutes + 30) / 60 
-        } else 0
     }
 
-    val uiState: StateFlow<StatisticsUiState> = combine(
-        subjectRepo.getAllSubjects(),
-        syncRepo.syncedAttendance,
-        db.subjectMappingDao().getAllMappings(),
-        settingsRepo.lastVerified
-    ) { subjects, remoteData, mappings, lastSync ->
-        if (remoteData.isEmpty()) {
-            return@combine StatisticsUiState(isEmpty = true)
+    private val forecastInputs = combine(
+        syncRepo.syncedAttendance, timetableRepo.getAllTimetableEntries(), subjectRepo.getAllSubjects(),
+        db.attendanceDao().observeActiveRecords(), db.subjectMappingDao().getAllMappings()
+    ) { remote, timetable, subjects, records, mappings ->
+        ForecastInputs(remote, timetable, subjects, records, mappings.associate { it.subjectCode to it.subjectName })
+    }
+
+    internal val forecastState = forecastInputs.combine(selections) { inputs, selected -> inputs to selected }
+        .combine(forecastClock) { (inputs, selected), now ->
+            calculateLeaveForecast(inputs.remote, inputs.timetable, inputs.subjects, inputs.records,
+                selected, inputs.names, now, ZoneId.systemDefault())
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    private data class ForecastInputs(
+        val remote: List<EduPrimeAttendanceEntity>, val timetable: List<TimetableEntryEntity>,
+        val subjects: List<SubjectEntity>, val records: List<AttendanceRecordEntity>, val names: Map<String, String>
+    )
+
+    val uiState: StateFlow<StatisticsUiState> = forecastInputs.combine(settingsRepo.lastVerified) { inputs, lastSync ->
+        val subjects = inputs.subjects
+        val byId = subjects.associateBy { it.id }
+        val eligibleIds = inputs.timetable.filter { AttendanceRules.eligible(it, byId[it.subjectId]) }.map { it.id }.toSet()
+        val local = inputs.records.filter { it.timetableEntryId in eligibleIds }
+            .distinctBy { it.date to it.timetableEntryId }
+        val localAbsences = local.count { it.status == AttendanceStatus.ABSENT }
+        val localHolidays = local.count { it.status == AttendanceStatus.HOLIDAY }
+        val official = AttendanceRules.officialTotals(inputs.remote, subjects)
+        if (official.isEmpty()) {
+            return@combine StatisticsUiState(localAbsences = localAbsences, localHolidays = localHolidays)
         }
 
-        val mappingMap = mappings.associate { it.subjectCode to it.subjectName }
-        val threshold = 0.75f
+        val mappingMap = inputs.names
+        val threshold = (AttendanceRules.MINIMUM_PERCENT / 100).toFloat()
 
         // Aggregate Overall Stats
-        val overallPresent = remoteData.sumOf { it.attendedClasses }
-        val overallTotal = remoteData.sumOf { it.conductedClasses }
+        val overallPresent = official.sumOf { it.attendedClasses }
+        val overallTotal = official.sumOf { it.conductedClasses }
         val overallPercentage = if (overallTotal > 0) (overallPresent.toFloat() / overallTotal) * 100 else 0f
         
         val isOverallLead = (overallPresent.toFloat() / (if (overallTotal == 0) 1 else overallTotal)) >= threshold
@@ -235,7 +147,7 @@ class StatisticsViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         // Subject-wise Stats
-        val subjectStats = remoteData.map { remote ->
+        val subjectStats = official.map { remote ->
             val localSubject = subjects.find { it.subjectCode == remote.subjectCode }
             val mappedName = mappingMap[remote.subjectCode] ?: remote.subjectName ?: remote.subjectCode
             
@@ -261,10 +173,12 @@ class StatisticsViewModel(application: Application) : AndroidViewModel(applicati
             isLead = isOverallLead,
             riskLevel = getStatusLabel(overallPercentage),
             lastSyncFormatted = lastSyncStr,
-            safeLeave75 = calculateSafeLeave(overallPresent, overallTotal, 0.75f),
-            safeLeave80 = calculateSafeLeave(overallPresent, overallTotal, 0.80f),
-            classesNeeded75 = calculateClassesNeeded(overallPresent, overallTotal, 0.75f),
-            classesNeeded80 = calculateClassesNeeded(overallPresent, overallTotal, 0.80f),
+            localAbsences = localAbsences,
+            localHolidays = localHolidays,
+            safeLeave75 = calculateSafeLeave(overallPresent, overallTotal, threshold),
+            safeLeave80 = calculateSafeLeave(overallPresent, overallTotal, (AttendanceRules.SAFE_PERCENT / 100).toFloat()),
+            classesNeeded75 = calculateClassesNeeded(overallPresent, overallTotal, threshold),
+            classesNeeded80 = calculateClassesNeeded(overallPresent, overallTotal, (AttendanceRules.SAFE_PERCENT / 100).toFloat()),
             subjectStats = subjectStats,
             isEmpty = false
         )
@@ -294,8 +208,8 @@ class StatisticsViewModel(application: Application) : AndroidViewModel(applicati
 
     private fun getStatusLabel(percentage: Float): String {
         return when {
-            percentage >= 80f -> "SAFE"
-            percentage >= 75f -> "AT RISK"
+            percentage >= AttendanceRules.SAFE_PERCENT -> "SAFE"
+            percentage >= AttendanceRules.MINIMUM_PERCENT -> "AT RISK"
             else -> "LOW"
         }
     }

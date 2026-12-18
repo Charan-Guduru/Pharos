@@ -141,7 +141,7 @@ fun AboutScreen(
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 AboutInfoItem("Build Type", BuildConfig.BUILD_TYPE.uppercase())
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                AboutInfoItem("Database Version", "6")
+                 AboutInfoItem("Database Version", AppDatabase.SCHEMA_VERSION.toString())
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 AboutInfoItem("Last Sync", lastSyncStr)
             }

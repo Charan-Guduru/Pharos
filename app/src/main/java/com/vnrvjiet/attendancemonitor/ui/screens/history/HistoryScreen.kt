@@ -50,8 +50,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.vnrvjiet.attendancemonitor.data.model.AttendanceStatus
-import com.vnrvjiet.attendancemonitor.data.model.VerificationState
-import com.vnrvjiet.attendancemonitor.util.TimeUtils
+import com.vnrvjiet.attendancemonitor.data.model.displayName
+import com.vnrvjiet.attendancemonitor.data.model.isOrdinaryAttendance
 
 @Composable
 fun HistoryScreen(viewModel: HistoryViewModel = viewModel()) {
@@ -87,7 +87,7 @@ fun HistoryScreen(viewModel: HistoryViewModel = viewModel()) {
                     )
                 )
 
-                val filters = listOf("All", "Present", "Absent", "Bunk", "Pending", "Verified", "Mismatch")
+                val filters = listOf("All", "Present", "Absent", "Bunk", "Pending", "Verified", "Mismatch", "Unverifiable", "Not required")
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -214,7 +214,7 @@ fun HistoryItemCard(item: HistoryItem) {
                 Column(horizontalAlignment = Alignment.End) {
                     StatusChip(item.record.status)
                     Spacer(modifier = Modifier.height(4.dp))
-                    VerificationBadge(item.record.verificationState)
+                    VerificationBadge(item.verificationLabel)
                 }
             }
 
@@ -224,72 +224,18 @@ fun HistoryItemCard(item: HistoryItem) {
                     modifier = Modifier.padding(horizontal = 16.dp)
                 )
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "Attendance Verification",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    
-                    DetailRow("Pharos Record", item.record.status.name)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    
-                    val verificationColor = when(item.record.verificationState) {
-                        VerificationState.VERIFIED -> Color(0xFF4CAF50)
-                        VerificationState.MISMATCH -> Color(0xFFF44336)
-                        VerificationState.PENDING -> MaterialTheme.colorScheme.onSurfaceVariant
+                    DetailRow("Recorded status", item.record.status.displayName())
+                    if (!item.record.status.isOrdinaryAttendance) {
+                        HistoryDetail("Recorded reason", item.record.status.displayName())
                     }
-                    
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Result", 
-                            style = MaterialTheme.typography.bodyMedium, 
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = when(item.record.verificationState) {
-                                    VerificationState.VERIFIED -> Icons.Default.CheckCircle
-                                    VerificationState.MISMATCH -> Icons.Default.Error
-                                    VerificationState.PENDING -> Icons.Default.Pending
-                                },
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp),
-                                tint = verificationColor
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = item.record.verificationState.name,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = verificationColor
-                            )
-                        }
+                    item.record.remarks?.takeIf { it.isNotBlank() }?.let {
+                        HistoryDetail("Remarks", it)
                     }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = "Reason",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = item.record.verificationMessage ?: "Waiting for portal sync...",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
-
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Last Checked: ${TimeUtils.formatTo12Hour(item.record.lastModified)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.outline
-                    )
+                    DetailRow("Verification", item.verificationLabel)
+                    item.record.verificationMessage?.takeIf { it.isNotBlank() }?.let {
+                        HistoryDetail("Verification explanation", it)
+                    }
                 }
             }
         }
@@ -338,30 +284,32 @@ fun StatusChip(status: AttendanceStatus) {
 }
 
 @Composable
-fun VerificationBadge(state: VerificationState) {
-    val color = when (state) {
-        VerificationState.VERIFIED -> Color(0xFF4CAF50)
-        VerificationState.MISMATCH -> Color(0xFFF44336)
-        VerificationState.PENDING -> MaterialTheme.colorScheme.outline
+private fun HistoryDetail(label: String, value: String) {
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 8.dp)
+    )
+    Text(text = value, style = MaterialTheme.typography.bodyMedium)
+}
+
+@Composable
+private fun VerificationBadge(label: String) {
+    val color = when (label) {
+        "Verified" -> Color(0xFF4CAF50)
+        "Mismatch" -> Color(0xFFF44336)
+        else -> MaterialTheme.colorScheme.outline
     }
-    
+    val icon = when (label) {
+        "Verified" -> Icons.Default.CheckCircle
+        "Mismatch" -> Icons.Default.Error
+        else -> Icons.Default.Pending
+    }
+
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(
-            imageVector = when(state) {
-                VerificationState.VERIFIED -> Icons.Default.CheckCircle
-                VerificationState.MISMATCH -> Icons.Default.Error
-                VerificationState.PENDING -> Icons.Default.Pending
-            },
-            contentDescription = null,
-            modifier = Modifier.size(12.dp),
-            tint = color
-        )
+        Icon(icon, contentDescription = null, modifier = Modifier.size(12.dp), tint = color)
         Spacer(modifier = Modifier.width(4.dp))
-        Text(
-            text = state.name,
-            fontSize = 10.sp,
-            color = color,
-            fontWeight = FontWeight.Medium
-        )
+        Text(label, fontSize = 10.sp, color = color, fontWeight = FontWeight.Medium)
     }
 }

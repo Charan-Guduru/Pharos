@@ -1,5 +1,6 @@
 package com.vnrvjiet.attendancemonitor.ui.components
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -10,11 +11,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import java.util.*
+import com.vnrvjiet.attendancemonitor.ui.screens.timetable.TimetableTimes
+import kotlinx.coroutines.launch
 
 @Composable
 fun WheelTimePickerDialog(
@@ -22,18 +27,15 @@ fun WheelTimePickerDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
-    val initialValues = remember(initialTime) {
-        try {
-            val parts = initialTime.split(" ", ":")
-            Triple(parts[0].toInt(), parts[1].toInt(), parts[2])
-        } catch (e: Exception) {
-            Triple(9, 0, "AM")
-        }
+    val initialMinutes = remember(initialTime) { TimetableTimes.parse(initialTime) ?: 540 }
+    var selectedHour by remember(initialTime) { mutableIntStateOf(TimetableTimes.hourOnWheel(initialMinutes)) }
+    var selectedMinute by remember(initialTime) { mutableIntStateOf(initialMinutes % 60) }
+    var selectedAmPm by remember(initialTime) { mutableStateOf(if (initialMinutes >= 720) "PM" else "AM") }
+    var expandedMinutes by remember(initialTime) { mutableStateOf(false) }
+    var retainedMinute by remember(initialTime) { mutableIntStateOf(initialMinutes % 60) }
+    val minuteOptions = remember(expandedMinutes, retainedMinute) {
+        TimetableTimes.minuteOptions(expandedMinutes, retainedMinute)
     }
-
-    var selectedHour by remember { mutableIntStateOf(initialValues.first) }
-    var selectedMinute by remember { mutableIntStateOf(initialValues.second) }
-    var selectedAmPm by remember { mutableStateOf(initialValues.third) }
 
     Dialog(onDismissRequest = onDismiss) {
         Surface(
@@ -60,6 +62,7 @@ fun WheelTimePickerDialog(
                 ) {
                     // Hour Wheel
                     WheelPicker(
+                        label = "Hour",
                         items = (1..12).toList(),
                         initialItem = selectedHour,
                         onItemSelected = { selectedHour = it },
@@ -68,19 +71,22 @@ fun WheelTimePickerDialog(
 
                     Text(":", fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 4.dp))
 
-                    // Minute Wheel
-                    WheelPicker(
-                        items = (0..59).toList(),
-                        initialItem = selectedMinute,
-                        format = { String.format(Locale.getDefault(), "%02d", it) },
-                        onItemSelected = { selectedMinute = it },
-                        modifier = Modifier.weight(1f)
-                    )
+                    key(expandedMinutes) {
+                        WheelPicker(
+                            label = "Minutes",
+                            items = minuteOptions,
+                            initialItem = selectedMinute,
+                            format = { it.toString().padStart(2, '0') },
+                            onItemSelected = { selectedMinute = it },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
 
                     Spacer(modifier = Modifier.width(16.dp))
 
                     // AM/PM Wheel
                     WheelPicker(
+                        label = "AM or PM",
                         items = listOf("AM", "PM"),
                         initialItem = selectedAmPm,
                         onItemSelected = { selectedAmPm = it },
@@ -88,7 +94,14 @@ fun WheelTimePickerDialog(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(24.dp))
+                TextButton(
+                    onClick = {
+                        retainedMinute = selectedMinute
+                        expandedMinutes = !expandedMinutes
+                    }
+                ) {
+                    Text(if (expandedMinutes) "Common Minutes" else "Edit Minutes")
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -98,8 +111,8 @@ fun WheelTimePickerDialog(
                         Text("Cancel")
                     }
                     TextButton(onClick = {
-                        val formattedTime = String.format(Locale.getDefault(), "%02d:%02d %s", selectedHour, selectedMinute, selectedAmPm)
-                        onConfirm(formattedTime)
+                        val minutes = (selectedHour % 12) * 60 + selectedMinute + if (selectedAmPm == "PM") 720 else 0
+                        onConfirm(TimetableTimes.display(minutes))
                     }) {
                         Text("OK")
                     }
@@ -110,7 +123,8 @@ fun WheelTimePickerDialog(
 }
 
 @Composable
-fun <T> WheelPicker(
+private fun <T> WheelPicker(
+    label: String,
     items: List<T>,
     initialItem: T,
     onItemSelected: (T) -> Unit,
@@ -118,19 +132,25 @@ fun <T> WheelPicker(
     format: (T) -> String = { it.toString() }
 ) {
     val initialIndex = items.indexOf(initialItem).coerceAtLeast(0)
+    val scope = rememberCoroutineScope()
     val state = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
     val snapFlingBehavior = rememberSnapFlingBehavior(lazyListState = state)
     
-    LaunchedEffect(state.isScrollInProgress) {
-        if (!state.isScrollInProgress) {
-            val centerIndex = state.firstVisibleItemIndex
-            if (centerIndex in items.indices) {
-                onItemSelected(items[centerIndex])
-            }
+    val centerIndex by remember {
+        derivedStateOf {
+            val layout = state.layoutInfo
+            val center = (layout.viewportStartOffset + layout.viewportEndOffset) / 2
+            layout.visibleItemsInfo.minByOrNull {
+                kotlin.math.abs(it.offset + it.size / 2 - center)
+            }?.index ?: initialIndex
         }
     }
 
-    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+    LaunchedEffect(state.isScrollInProgress, centerIndex) {
+        if (!state.isScrollInProgress) onItemSelected(items[centerIndex])
+    }
+
+    Box(modifier = modifier.semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
         // Highlight background for the middle item
         Surface(
             modifier = Modifier.fillMaxWidth().height(40.dp),
@@ -149,25 +169,30 @@ fun <T> WheelPicker(
                 val item = items[index]
                 
                 // Using a derived state to determine selection/scaling to avoid excessive recomposition
-                val isSelected = remember { derivedStateOf { state.firstVisibleItemIndex == index } }
+                val isSelected = centerIndex == index
                 
                 Box(
                     modifier = Modifier
                         .height(40.dp)
                         .fillMaxWidth()
+                        .semantics { selected = isSelected }
+                        .clickable {
+                            onItemSelected(item)
+                            scope.launch { state.scrollToItem(index) }
+                        }
                         .graphicsLayer {
                             // Subdue items that are not in the center
-                            alpha = if (isSelected.value) 1f else 0.4f
-                            scaleX = if (isSelected.value) 1.2f else 0.9f
-                            scaleY = if (isSelected.value) 1.2f else 0.9f
+                            alpha = if (isSelected) 1f else 0.4f
+                            scaleX = if (isSelected) 1.2f else 0.9f
+                            scaleY = if (isSelected) 1.2f else 0.9f
                         },
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = format(item),
                         style = MaterialTheme.typography.titleLarge,
-                        color = if (isSelected.value) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontWeight = if (isSelected.value) FontWeight.Bold else FontWeight.Normal
+                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                     )
                 }
             }

@@ -18,11 +18,11 @@ class RoomAttendanceRepository(private val attendanceDao: AttendanceDao) {
     }
 
     suspend fun insertRecord(record: AttendanceRecordEntity): Long {
-        return attendanceDao.insertRecord(record)
+        return attendanceDao.insertActiveRecord(record)
     }
 
     suspend fun updateRecord(record: AttendanceRecordEntity) {
-        attendanceDao.updateRecord(record)
+        attendanceDao.updateActiveRecord(record)
     }
 
     suspend fun clearAllRecords() {

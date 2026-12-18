@@ -56,6 +56,7 @@ import com.vnrvjiet.attendancemonitor.util.TimeUtils
 fun SyncStatusScreen(
     onBack: () -> Unit,
     onNavigateToSetup: () -> Unit,
+    onReviewSemester: (() -> Unit)? = null,
     viewModel: SyncStatusViewModel = viewModel()
 ) {
     val uiState by viewModel.fullUiState.collectAsStateWithLifecycle()
@@ -142,6 +143,11 @@ fun SyncStatusScreen(
             )
 
             val currentDay = AttendanceDay.at()
+            if (onReviewSemester != null) {
+                androidx.compose.material3.TextButton(onClick = onReviewSemester) {
+                    Text("Review Possible Semester Change")
+                }
+            }
             if (uiState.comparisonDate == currentDay.date && uiState.comparisonZone == currentDay.zoneId &&
                 uiState.dailyChanges.isNotEmpty()
             ) {

@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.*
@@ -59,12 +61,14 @@ fun StatisticsScreen(viewModel: StatisticsViewModel = viewModel()) {
     if (showForecast && forecastState != null) {
         LeaveForecastSheet(
             state = forecastState!!,
+            onTogglePeriod = viewModel::togglePeriod,
+            onSetAll = viewModel::setAllPeriods,
             onDismiss = { viewModel.setShowForecast(false) }
         )
     }
 
     if (uiState.isEmpty) {
-        EmptyStatisticsState()
+        EmptyStatisticsState(uiState) { showMultiDatePicker = true }
     } else {
         LazyColumn(
             modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp),
@@ -79,7 +83,7 @@ fun StatisticsScreen(viewModel: StatisticsViewModel = viewModel()) {
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            "Overall Summary", 
+                            "EduPrime Attendance Summary",
                             style = MaterialTheme.typography.titleMedium, 
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
@@ -112,6 +116,7 @@ fun StatisticsScreen(viewModel: StatisticsViewModel = viewModel()) {
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                        LocalAttendanceSummary(uiState)
                     }
                 }
             }
@@ -255,7 +260,7 @@ fun GoalDetailItem(
 }
 
 @Composable
-fun EmptyStatisticsState() {
+private fun EmptyStatisticsState(state: StatisticsUiState, onOpenForecast: () -> Unit) {
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
@@ -271,11 +276,25 @@ fun EmptyStatisticsState() {
                 style = MaterialTheme.typography.bodyLarge
             )
             Text(
-                "Record your attendance to see analysis", 
-                style = MaterialTheme.typography.bodySmall, 
+                "Sync EduPrime to see official totals",
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.outline
             )
+            LocalAttendanceSummary(state)
+            TextButton(onClick = onOpenForecast) { Text("Leave Forecast") }
         }
+    }
+}
+
+@Composable
+private fun LocalAttendanceSummary(state: StatisticsUiState) {
+    if (state.localAbsences > 0 || state.localHolidays > 0) {
+        Text(
+            "Local records: ${state.localAbsences} absent periods · ${state.localHolidays} holiday periods",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 12.dp)
+        )
     }
 }
 
@@ -487,7 +506,7 @@ fun MultiDatePickerDialog(
                 enabled = selectedDates.isNotEmpty(),
                 shape = MaterialTheme.shapes.medium
             ) {
-                Text("Calculate")
+                Text("Review Periods")
             }
         },
         dismissButton = {
@@ -605,142 +624,89 @@ fun CalendarGrid(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LeaveForecastSheet(
+internal fun LeaveForecastSheet(
     state: LeaveForecastUiState,
+    onTogglePeriod: (Long, Long) -> Unit,
+    onSetAll: (Long, Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val sdf = remember { SimpleDateFormat("dd MMM yyyy", Locale.getDefault()) }
-    
-    val periodStr = if (state.selectedDates.size == 1) {
-        sdf.format(Date(state.selectedDates.first()))
-    } else {
-        "${state.selectedDates.size} planned days"
-    }
+    val dateFormat = remember { SimpleDateFormat("EEE, dd MMM yyyy", Locale.getDefault()) }
+    var activeDate by remember { mutableStateOf<Long?>(null) }
+    val day = state.days.find { it.date == activeDate } ?: state.days.firstOrNull()
+    var showDates by remember { mutableStateOf(false) }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surface,
-        contentColor = MaterialTheme.colorScheme.onSurface
-    ) {
-        Column(
-            modifier = Modifier
-                .padding(24.dp)
-                .padding(bottom = 32.dp)
-                .fillMaxWidth()
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(start = 24.dp, end = 24.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = "Leave Forecast",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary
-            )
-            Text(
-                text = "Prediction assuming absence on explicitly selected dates.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            ForecastDetailRow("Planned Absence", periodStr)
-            ForecastDetailRow("Current Attendance", "${String.format(Locale.getDefault(), "%.2f", state.currentPercentage)}%")
-            ForecastDetailRow("Classes Missed", state.totalClassesMissed.toString())
-            
-            if (state.dailyBreakdown.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(16.dp))
-                Text(
-                    text = "Absence Breakdown",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Surface(
-                    modifier = Modifier
-                        .padding(top = 8.dp)
-                        .fillMaxWidth()
-                        .heightIn(max = 160.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    val breakdownSdf = remember { SimpleDateFormat("dd MMM (EEE)", Locale.getDefault()) }
-                    LazyColumn(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        items(state.dailyBreakdown) { day ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = breakdownSdf.format(Date(day.date)),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (day.isSunday) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = if (day.isSunday) "Sunday (0)" else "${day.classCount} classes",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.Bold
-                                )
+            item {
+                Text("Leave Forecast", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text("Unselected eligible periods are assumed attended through the last chosen date. Periods already ended or recorded are excluded from projections.")
+                ForecastDetailRow("Current attendance", forecastPercentage(state.current))
+                ForecastDetailRow("Projected attendance", forecastPercentage(state.projected))
+                ForecastDetailRow("Attendance units missed", state.missedUnits.toString())
+            }
+            if (day != null) {
+                item {
+                    Box {
+                        OutlinedButton(onClick = { showDates = true }) { Text(dateFormat.format(Date(day.date))) }
+                        DropdownMenu(expanded = showDates, onDismissRequest = { showDates = false }) {
+                            state.days.forEach { option ->
+                                DropdownMenuItem(text = { Text(dateFormat.format(Date(option.date))) }, onClick = {
+                                    activeDate = option.date
+                                    showDates = false
+                                })
                             }
                         }
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(enabled = day.periods.any { it.selectable }, onClick = { onSetAll(day.date, true) }) {
+                            Text("Select All (Whole Day)")
+                        }
+                        TextButton(enabled = day.periods.any { it.selected }, onClick = { onSetAll(day.date, false) }) {
+                            Text("Clear All")
+                        }
+                    }
+                    if (day.periods.isEmpty()) Text("No scheduled periods for this date.")
+                }
+                items(day.periods, key = { it.id }) { period ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().toggleable(
+                            value = period.selected,
+                            enabled = period.selectable,
+                            role = Role.Checkbox,
+                            onValueChange = { onTogglePeriod(day.date, period.id) }
+                        ).heightIn(min = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(period.selected, onCheckedChange = null, enabled = period.selectable)
+                        Spacer(Modifier.width(8.dp))
+                        Text(period.label, color = if (period.selectable) MaterialTheme.colorScheme.onSurface
+                            else MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "Predicted Attendance",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    val riskColor = getRiskColor(state.predictedPercentage)
-                    Text(
-                        text = state.status,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = riskColor,
-                        fontWeight = FontWeight.ExtraBold
-                    )
+            if (state.subjects.isNotEmpty()) {
+                item { Text("Affected Subjects", style = MaterialTheme.typography.titleMedium) }
+                items(state.subjects) { subject ->
+                    Text(subject.name, style = MaterialTheme.typography.titleSmall)
+                    ForecastDetailRow("Current → projected", "${forecastPercentage(subject.current)} → ${forecastPercentage(subject.projected)}")
+                    if (subject.belowThreshold) {
+                        Text("Projected below ${state.minimum.toInt()}%", color = MaterialTheme.colorScheme.error)
+                    }
                 }
-                Text(
-                    text = "${String.format(Locale.getDefault(), "%.2f", state.predictedPercentage)}%",
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = MaterialTheme.colorScheme.primary
-                )
             }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            val changeSign = if (state.change > 0) "+" else ""
-            val changeColor = if (state.change >= 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-            Text(
-                text = "Change: $changeSign${String.format(Locale.getDefault(), "%.2f", state.change)} percentage points",
-                style = MaterialTheme.typography.bodyMedium,
-                color = changeColor,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.align(Alignment.End)
-            )
-
-            Spacer(modifier = Modifier.height(32.dp))
-
-            Button(
-                onClick = onDismiss,
-                modifier = Modifier.fillMaxWidth().height(56.dp),
-                shape = MaterialTheme.shapes.medium
-            ) {
-                Text("Close")
+            item {
+                Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("Close") }
             }
         }
     }
 }
+
+private fun forecastPercentage(value: Double?): String =
+    value?.let { String.format(Locale.getDefault(), "%.2f%%", it) } ?: "No recorded classes"
 
 @Composable
 fun ForecastDetailRow(label: String, value: String) {

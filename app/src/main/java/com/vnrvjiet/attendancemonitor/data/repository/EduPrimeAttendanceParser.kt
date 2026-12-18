@@ -12,6 +12,9 @@ internal object EduPrimeAttendanceParser {
             candidate.selectFirst("tr")?.text()?.contains("Cumulative", ignoreCase = true) == true
         } ?: invalidResponse()
 
+        val subjectNameColumn = table.selectFirst("tr")?.children()?.indexOfFirst {
+            it.text().trim().equals("Subject Name", ignoreCase = true)
+        } ?: -1
         val records = table.select("tr").drop(1).filter { it.text().isNotBlank() }.mapNotNull { row ->
             val label = row.children().firstOrNull()?.text()?.trim().orEmpty()
             if (label.trimEnd(':').lowercase() in totalLabels) return@mapNotNull null
@@ -26,7 +29,8 @@ internal object EduPrimeAttendanceParser {
 
             EduPrimeAttendanceRecord(
                 subjectCode = subjectCode,
-                subjectName = subjectCode,
+                subjectName = row.children().getOrNull(subjectNameColumn)?.text()?.takeIf { it.isNotBlank() }
+                    ?: subjectCode,
                 conductedClasses = conducted,
                 attendedClasses = attended,
                 attendancePercentage = if (conducted == 0) 0.0 else attended.toDouble() / conducted * 100

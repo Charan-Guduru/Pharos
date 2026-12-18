@@ -1,6 +1,9 @@
 package com.vnrvjiet.attendancemonitor.data.model
 
 import com.vnrvjiet.attendancemonitor.data.local.entity.AttendanceRecordEntity
+import com.vnrvjiet.attendancemonitor.data.local.entity.AttendanceSnapshotEntity
+import com.vnrvjiet.attendancemonitor.data.local.entity.EduPrimeAttendanceEntity
+import com.vnrvjiet.attendancemonitor.data.local.entity.SemesterArchiveEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.SubjectEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.SubjectMappingEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.TimetableEntryEntity
@@ -18,7 +21,11 @@ data class BackupData(
     
     // New portable format (v2)
     val portableTimetable: List<PortableTimetableEntry>? = null,
-    val portableAttendanceHistory: List<PortableAttendanceRecord>? = null
+    val portableAttendanceHistory: List<PortableAttendanceRecord>? = null,
+    val semesterArchives: List<SemesterArchiveEntity>? = null,
+    val portalAttendance: List<EduPrimeAttendanceEntity>? = null,
+    val verificationSnapshots: List<AttendanceSnapshotEntity>? = null,
+    val portalSemesterId: String? = null
 )
 
 data class PortableTimetableEntry(
@@ -26,7 +33,8 @@ data class PortableTimetableEntry(
     val startTime: String,
     val endTime: String,
     val subjectCode: String,
-    val subjectName: String
+    val subjectName: String,
+    val isAttendanceTracked: Boolean? = null
 )
 
 data class PortableAttendanceRecord(

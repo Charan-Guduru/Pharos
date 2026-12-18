@@ -3,7 +3,9 @@ package com.vnrvjiet.attendancemonitor.data.repository
 import com.vnrvjiet.attendancemonitor.data.local.entity.AttendanceRecordEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.SubjectEntity
 import com.vnrvjiet.attendancemonitor.data.local.entity.TimetableEntryEntity
+import com.vnrvjiet.attendancemonitor.data.model.AttendanceRules
 import com.vnrvjiet.attendancemonitor.data.model.AttendanceStatus
+import com.vnrvjiet.attendancemonitor.data.model.requiresVerification
 import com.vnrvjiet.attendancemonitor.data.model.ComparisonResult
 import com.vnrvjiet.attendancemonitor.data.model.ComparisonStatus
 import com.vnrvjiet.attendancemonitor.data.model.EduPrimeAttendanceRecord
@@ -12,6 +14,9 @@ import com.vnrvjiet.attendancemonitor.data.model.VerificationState
 
 import com.vnrvjiet.attendancemonitor.data.local.entity.AttendanceSnapshotEntity
 import com.vnrvjiet.attendancemonitor.util.TimeUtils
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 
 class AttendanceComparisonRepository {
 
@@ -32,152 +37,102 @@ class AttendanceComparisonRepository {
         lastSyncedAt: Long = System.currentTimeMillis()
     ): Pair<List<ComparisonResult>, List<AttendanceRecordEntity>> {
         
-        // 1. Map timetable entry ID to subject details (code + end time)
-        val timetableInfo = timetable.associate { entry ->
-            val subject = subjects.find { it.id == entry.subjectId }
-            entry.id to Pair(subject?.subjectCode ?: "UNKNOWN", entry.endTime)
-        }
-
+        val subjectsById = subjects.associateBy { it.id }
+        val active = timetable.filter { AttendanceRules.eligible(it, subjectsById[it.subjectId]) }.associateBy { it.id }
         val snapshotMap = snapshots.associateBy { it.subjectCode }
-
-        // 2. State Machine Logic for VerificationState
+        val remoteByCode = eduPrimeData.associateBy { it.subjectCode }
+        val zone = ZoneId.systemDefault()
+        val activeRecords = localRecords.filter { it.timetableEntryId in active }
+        val recordedOccurrences = activeRecords.groupBy { dayFor(it.date, zone) to it.timetableEntryId }
+        val entriesByCode = active.values.groupBy { subjectsById.getValue(checkNotNull(it.subjectId)).subjectCode }
+        val records = activeRecords.filter { it.status.requiresVerification }
+        val recordsByCode = records.groupBy { subjectsById.getValue(active.getValue(it.timetableEntryId).subjectId!!).subjectCode }
         val updatedLocalRecords = mutableListOf<AttendanceRecordEntity>()
-        val budgets = eduPrimeData.associateBy { it.subjectCode }
-        
-        // Group and sort records per subject
-        // IMPORTANT Phase 3 Rule: Exclude untracked timetable entries from verification to prevent null crashes
-        val subjectRecords = localRecords.filter { record -> 
-            val entry = timetable.find { it.id == record.timetableEntryId }
-            entry?.isAttendanceTracked == true
-        }.groupBy { timetableInfo[it.timetableEntryId]?.first ?: "UNKNOWN" }
 
-        subjectRecords.forEach { (code, records) ->
-            if (code == "UNKNOWN") {
-                updatedLocalRecords.addAll(records)
-                return@forEach
+        for ((code, claims) in recordsByCode) {
+            val remote = remoteByCode[code]
+            val baseline = snapshotMap[code]
+            val occurrences = claims.associateWith { claim ->
+                val entry = active.getValue(claim.timetableEntryId)
+                occurrenceEnd(dayFor(claim.date, zone), entry, zone) to AttendanceRules.units(entry)
             }
+            val candidates = if (baseline == null) emptyList() else claims.filter {
+                val (end, units) = occurrences.getValue(it)
+                units > 0 && end != null && end > baseline.lastUpdated && end < lastSyncedAt
+            }.sortedBy { occurrences.getValue(it).first }
 
-            val remote = budgets[code]
-            val snapshot = snapshotMap[code]
-
-            // Sort subject records chronologically (Date then Time)
-            val sorted = records.sortedWith { r1, r2 ->
-                if (r1.date != r2.date) r1.date.compareTo(r2.date)
-                else {
-                    val t1 = timetableInfo[r1.timetableEntryId]?.second ?: ""
-                    val t2 = timetableInfo[r2.timetableEntryId]?.second ?: ""
-                    TimeUtils.parseTimeToMinutes(t1).compareTo(TimeUtils.parseTimeToMinutes(t2))
-                }
-            }
-
-            if (remote == null || snapshot == null) {
-                // If no remote data or baseline snapshot yet, we cannot safely verify.
-                updatedLocalRecords.addAll(sorted.map { it.copy(verificationState = VerificationState.PENDING) })
-                return@forEach
-            }
-
-            // Identify records occurring AFTER the snapshot baseline
-            val recordsAfterSnapshot = sorted.filter { 
-                val endTimeStr = timetableInfo[it.timetableEntryId]?.second ?: ""
-                val endMillis = it.date + (TimeUtils.parseTimeToMinutes(endTimeStr) * 60 * 1000L)
-                endMillis > snapshot.lastUpdated 
-            }
-            
-            val countBeforeSnapshot = sorted.size - recordsAfterSnapshot.size
-            val basePortalConducted = snapshot.conductedClasses
-            val basePortalAttended = snapshot.attendedClasses
-
-            sorted.forEachIndexed { i, record ->
-                val localPos = i + 1
-                val isAfterSnapshot = localPos > countBeforeSnapshot
-                
-                val endTimeStr = timetableInfo[record.timetableEntryId]?.second ?: ""
-                val recordEndMillis = record.date + (TimeUtils.parseTimeToMinutes(endTimeStr) * 60 * 1000L)
-
-                val expectedPortalConducted = if (isAfterSnapshot) {
-                    basePortalConducted + (localPos - countBeforeSnapshot)
-                } else {
-                    basePortalConducted - (countBeforeSnapshot - localPos)
+            val deltaConducted = if (baseline != null && remote != null) {
+                remote.conductedClasses - baseline.conductedClasses
+            } else 0
+            val deltaAttended = if (baseline != null && remote != null) {
+                remote.attendedClasses - baseline.attendedClasses
+            } else 0
+            var coveredUnits = 0
+            val covered = candidates.takeWhile {
+                coveredUnits += occurrences.getValue(it).second
+                coveredUnits <= deltaConducted
+            }.toSet()
+            val lastCoveredEnd = covered.mapNotNull { occurrences.getValue(it).first }.maxOrNull()
+            // Cumulative totals cannot identify a period if an earlier scheduled occurrence has no unique local record.
+            val hasUnrecordedPeriod = baseline != null && lastCoveredEnd != null &&
+                generateSequence(dayFor(baseline.lastUpdated, zone)) { it.plusDays(1) }
+                    .takeWhile { it <= dayFor(lastCoveredEnd, zone) }
+                    .any { day ->
+                        entriesByCode.getValue(code).any { entry ->
+                            entry.dayOfWeek == day.dayOfWeek.value && AttendanceRules.units(entry) > 0 &&
+                                occurrenceEnd(day, entry, zone)?.let { it > baseline.lastUpdated && it <= lastCoveredEnd } == true &&
+                                recordedOccurrences[day to entry.id]?.size != 1
+                        }
+                    }
+            val exactlyCovered = !hasUnrecordedPeriod &&
+                covered.sumOf { occurrences.getValue(it).second } == deltaConducted &&
+                deltaAttended in 0..deltaConducted &&
+                covered.size == covered.map { occurrences.getValue(it).first }.toSet().size &&
+                candidates.filter { it !in covered }.none { next ->
+                    covered.any { occurrences.getValue(it).first == occurrences.getValue(next).first }
                 }
 
-                val newState: Pair<VerificationState, String> = when {
-                    // Rule 1: Temporal Guard (Cannot verify if sync happened before/during class)
-                    recordEndMillis >= lastSyncedAt -> VerificationState.PENDING to "Class ends after the last portal sync."
-                    
-                    // Rule 2: Portal Reach
-                    // If the portal's total conducted classes haven't reached this index, we cannot verify anything.
-                    remote.conductedClasses < expectedPortalConducted -> VerificationState.PENDING to "EduPrime has not reflected this class yet."
-                    
-                    // Rule 3: Attendance Comparison
+            for (claim in claims) {
+                val (end, units) = occurrences.getValue(claim)
+                val result = when {
+                    end == null || units == 0 -> VerificationState.PENDING to VerificationEvidence.INVALID_PERIOD
+                    remote == null || baseline == null -> VerificationState.PENDING to VerificationEvidence.MISSING_BASELINE
+                    end >= lastSyncedAt -> VerificationState.PENDING to "This period ends after the last portal sync."
+                    end <= baseline.lastUpdated -> {
+                        if (claim.verificationState != VerificationState.PENDING) {
+                            updatedLocalRecords.add(claim)
+                            continue
+                        }
+                        VerificationState.PENDING to VerificationEvidence.HISTORICAL
+                    }
+                    !exactlyCovered -> VerificationState.PENDING to VerificationEvidence.AMBIGUOUS
+                    claim !in covered -> VerificationState.PENDING to "EduPrime has not reflected this period yet."
                     else -> {
-                        if (isAfterSnapshot) {
-                            // Delta Logic (Immune to historical surplus)
-                            val deltaLocalPresent = recordsAfterSnapshot
-                                .take(localPos - countBeforeSnapshot)
-                                .count { it.status in ATTENDANCE_SEEKING_STATUSES }
-                            
-                            val deltaPortalAttended = remote.attendedClasses - basePortalAttended
-                            val deltaPortalConducted = remote.conductedClasses - basePortalConducted
-                            val currentPosInDelta = localPos - countBeforeSnapshot
-                            
-                            // Determine expected outcome based on status
-                            val expectsAttendance = record.status in ATTENDANCE_SEEKING_STATUSES
-                            
-                            // We only evaluate if the portal has published enough classes
-                            if (deltaPortalConducted >= currentPosInDelta) {
-                                // If the student claims attendance, the portal must have granted it
-                                // deltaPortalAttended must cover all claimed attendance up to this point
-                                if (expectsAttendance) {
-                                    if (deltaPortalAttended >= deltaLocalPresent) {
-                                        VerificationState.VERIFIED to "Portal attendance increased, confirming your record."
-                                    } else {
-                                        VerificationState.MISMATCH to "EduPrime did not record the expected attendance for this class."
-                                    }
-                                } else {
-                                    // If student claims absence/bunk/holiday
-                                    // The portal must NOT have granted attendance for this specific slot.
-                                    // Meaning: Total attended <= Total claimed presents
-                                    if (deltaPortalAttended <= deltaLocalPresent) {
-                                        VerificationState.VERIFIED to "EduPrime did not record attendance, matching your record."
-                                    } else {
-                                        VerificationState.MISMATCH to "Portal attendance increased unexpectedly."
-                                    }
-                                }
-                            } else {
-                                VerificationState.PENDING to "EduPrime has not reflected this class yet."
-                            }
-                        } else {
-                            // Historical Logic (Records BEFORE the snapshot)
-                            val localPresentCount = sorted.take(localPos).count { it.status in ATTENDANCE_SEEKING_STATUSES }
-                            val expectsAttendance = record.status in ATTENDANCE_SEEKING_STATUSES
-                            
-                            if (expectsAttendance) {
-                                if (remote.attendedClasses >= localPresentCount) {
-                                    VerificationState.VERIFIED to "Historical total matches."
-                                } else {
-                                    VerificationState.MISMATCH to "EduPrime did not record the expected attendance for this class."
-                                }
-                            } else {
-                                if (remote.attendedClasses <= localPresentCount) {
-                                    VerificationState.VERIFIED to "EduPrime did not record attendance, matching your record."
-                                } else {
-                                    VerificationState.MISMATCH to "Portal attendance increased unexpectedly."
-                                }
-                            }
+                        val minimumAttended = maxOf(0, deltaAttended - (deltaConducted - units))
+                        val maximumAttended = minOf(units, deltaAttended)
+                        val expectsAttendance = claim.status in ATTENDANCE_SEEKING_STATUSES
+                        when {
+                            expectsAttendance && minimumAttended == units || !expectsAttendance && maximumAttended == 0 ->
+                                VerificationState.VERIFIED to "The portal change matches the recorded attendance units."
+                            expectsAttendance && maximumAttended < units || !expectsAttendance && minimumAttended > 0 ->
+                                VerificationState.MISMATCH to "The portal change conflicts with the recorded attendance units."
+                            else -> VerificationState.PENDING to VerificationEvidence.AMBIGUOUS
                         }
                     }
                 }
-                updatedLocalRecords.add(record.copy(verificationState = newState.first, verificationMessage = newState.second))
+                val retainVerdict = result.first == VerificationState.PENDING &&
+                    claim.verificationState != VerificationState.PENDING
+                updatedLocalRecords.add(
+                    if (retainVerdict) claim else claim.copy(verificationState = result.first, verificationMessage = result.second)
+                )
             }
         }
 
-        // 3. Generate UI Comparison Results (using current simple logic)
-        val localAggregates = updatedLocalRecords.groupBy { record ->
-            timetableInfo[record.timetableEntryId]?.first ?: "UNKNOWN"
-        }.mapValues { (_, records) ->
-            val attended = records.count { it.status in ATTENDANCE_SEEKING_STATUSES }
-            val conducted = records.size
-            Pair(attended, conducted)
+        val localAggregates = recordsByCode.mapValues { (_, claims) ->
+            val attended = claims.filter { it.status in ATTENDANCE_SEEKING_STATUSES }
+                .sumOf { AttendanceRules.units(active.getValue(it.timetableEntryId)) }
+            val conducted = claims.sumOf { AttendanceRules.units(active.getValue(it.timetableEntryId)) }
+            attended to conducted
         }
 
         val results = eduPrimeData.map { remote ->
@@ -215,4 +170,12 @@ class AttendanceComparisonRepository {
         
         return Pair(results, updatedLocalRecords)
     }
+
+    private fun dayFor(timestamp: Long, zone: ZoneId): LocalDate =
+        Instant.ofEpochMilli(timestamp).atZone(zone).toLocalDate()
+
+    private fun occurrenceEnd(day: LocalDate, entry: TimetableEntryEntity, zone: ZoneId): Long? =
+        TimeUtils.parsePeriodTime(entry.endTime)?.let { minute ->
+            day.atStartOfDay().plusMinutes(minute.toLong()).atZone(zone).toInstant().toEpochMilli()
+        }
 }

@@ -43,7 +43,7 @@ class SyncRepository(
     companion object {
         internal const val SYNC_LOG_TAG = "PharosSync"
         private const val SYNC_FAILURE_NOTIFICATION_ID = 999
-        private val coordinator = SyncCoordinator(log = { Log.i(SYNC_LOG_TAG, it) })
+        internal val coordinator = SyncCoordinator(log = { Log.i(SYNC_LOG_TAG, it) })
     }
 
     suspend fun performSync(source: SyncSource, workerAttempt: Int = 1): SyncOutcome = withContext(Dispatchers.IO) {
@@ -168,10 +168,16 @@ class SyncRepository(
         val dob = settingsRepo.getDob()
         if (user.isEmpty() || pass.isEmpty()) throw SyncException(SyncFailure.MISSING_CREDENTIALS)
 
-        val requestTime = System.currentTimeMillis()
-        val remoteRecords = eduPrimeRepo.fetchAttendance(user, pass, dob)
-        val mappedCodes = mappingDao.getAllMappingsList().map { it.subjectCode }.toSet()
+        val incoming = eduPrimeRepo.fetchAttendance(user, pass, dob)
+        val remoteRecords = incoming.records
         val previous = attendanceDao.getAllAttendanceList()
+        val database = context?.let(AppDatabase::getDatabase)
+        val semesters = database?.let(::SemesterRepository)
+        when (semesters?.assess(incoming, previous)) {
+            SemesterDecision.REVIEW -> throw SyncDeferred(SyncSkipReason.SEMESTER_REVIEW)
+            SemesterDecision.KEEP_CACHE -> throw SyncDeferred(SyncSkipReason.INCOMPLETE_SUBJECT_SET)
+            else -> Unit
+        }
         val timestamp = System.currentTimeMillis()
         val zone = ZoneId.systemDefault()
         val day = AttendanceDay.at(timestamp, zone)
@@ -188,21 +194,27 @@ class SyncRepository(
 
         val baseline = ensureDailyBaseline(day, previous)
         if (previous.isEmpty()) {
-            saveDailyBaseline(DailyAttendanceBaseline.capture(day, entities), "initialize_first_sync")
+            saveDailyBaseline(DailyAttendanceBaseline.capture(day, entities).copy(generation = baseline.generation), "initialize_first_sync")
         } else if (baseline.cacheTimestamp >= timestamp) {
             saveDailyBaseline(baseline.copy(cacheTimestamp = timestamp - 1), "clock_adjustment")
         }
 
+        var hasMissingMappings = false
         val updateVerificationAndCache: suspend () -> Unit = {
             val snapshots = snapshotDao.getAllSnapshotsList()
             if (snapshots.isEmpty() || AttendanceDay.at(snapshots.first().lastUpdated, zone) != day) {
-                val baselineTime = if (AttendanceDay.at(requestTime, zone) == day) requestTime else timestamp
                 val verificationBaseline = previous.ifEmpty { entities }.map { entry ->
-                    AttendanceSnapshotEntity(entry.subjectCode, entry.conductedClasses, entry.attendedClasses, baselineTime)
+                    AttendanceSnapshotEntity(
+                        entry.subjectCode, entry.conductedClasses, entry.attendedClasses, entry.lastSyncedAt
+                    )
                 }
                 snapshotDao.updateSnapshot(verificationBaseline)
             }
             attendanceDao.syncAttendance(entities)
+            semesters?.refreshPortalNames(incoming, previous, timestamp)
+            semesters?.recordActivePortalId(incoming.semesterId)
+            val mappedCodes = mappingDao.getAllMappingsList().map { it.subjectCode }.toSet()
+            hasMissingMappings = remoteRecords.any { it.subjectCode !in mappedCodes }
         }
         context?.let { AppDatabase.getDatabase(it).withTransaction { updateVerificationAndCache() } }
             ?: updateVerificationAndCache()
@@ -216,7 +228,7 @@ class SyncRepository(
         if (newlyChanged.isNotEmpty() && settingsRepo.eduPrimeUpdates.value) {
             onCommittedUpdate { sendAttendanceUpdateNotification(newlyChanged, previous) }
         }
-        return remoteRecords.any { it.subjectCode !in mappedCodes }
+        return hasMissingMappings
     }
 
     /**
@@ -270,23 +282,25 @@ class SyncRepository(
             coordinator.withExclusiveAccess {
                 val current = attendanceDao.getAllAttendanceList()
                 val day = AttendanceDay.at()
-                ensureDailyBaseline(day, current)
+                val baseline = ensureDailyBaseline(day, current)
                 val acknowledged = DailyAttendanceBaseline.acknowledge(expectedDay, expectedCacheTimestamp, day, current)
                 if (acknowledged != null) {
-                    saveDailyBaseline(acknowledged, "acknowledged")
+                    saveDailyBaseline(acknowledged.copy(generation = baseline.generation), "acknowledged")
                 } else {
                     Log.i(SYNC_LOG_TAG, "phase=daily_comparison decision=skip reason=stale_acknowledgment")
                 }
             }
         }
 
-    private fun ensureDailyBaseline(
+    private suspend fun ensureDailyBaseline(
         day: AttendanceDay,
         cache: List<EduPrimeAttendanceEntity>
     ): DailyAttendanceBaseline {
         val existing = settingsRepo.dailyAttendanceBaseline.value
-        val current = DailyAttendanceBaseline.forDay(existing, day, cache)
-        if (existing === current) {
+        val generation = context?.let { AppDatabase.getDatabase(it).semesterDao().getState()?.generation } ?: 0L
+        val matching = existing?.takeIf { it.generation == generation }
+        val current = DailyAttendanceBaseline.forDay(matching, day, cache).copy(generation = generation)
+        if (existing == current) {
             Log.i(SYNC_LOG_TAG, "phase=daily_comparison decision=skip reason=same_day")
             return current
         }

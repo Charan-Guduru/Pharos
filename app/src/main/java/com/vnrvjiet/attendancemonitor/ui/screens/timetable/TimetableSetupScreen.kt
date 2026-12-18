@@ -3,6 +3,7 @@ package com.vnrvjiet.attendancemonitor.ui.screens.timetable
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.ui.platform.LocalContext
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.ui.window.Dialog
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -10,6 +11,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.Add
@@ -43,6 +48,8 @@ fun TimetableSetupScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var showAddDialog by remember { mutableStateOf(false) }
     var entryToEdit by remember { mutableStateOf<TimetableEntryEntity?>(null) }
+    var periodToDelete by remember { mutableStateOf<Pair<TimetableItemModel, Long>?>(null) }
+    var dayToReplace by remember { mutableStateOf<Pair<Int, Long>?>(null) }
     var showScreenshotOptions by remember { mutableStateOf(false) }
     
     val importViewModel: ScreenshotImportViewModel = viewModel()
@@ -53,7 +60,7 @@ fun TimetableSetupScreen(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null) {
-            importViewModel.processImage(context, uri)
+            importViewModel.processImage(uri)
         }
     }
 
@@ -73,7 +80,77 @@ fun TimetableSetupScreen(
         }
     }
 
+    val screenshotReview = importState as? ImportState.Review
+    if (screenshotReview != null) {
+        ScreenshotReviewScreen(screenshotReview, importViewModel)
+        return
+    }
+
+    when (val scan = importState) {
+        is ImportState.Analyzing -> Dialog(onDismissRequest = importViewModel::resetState) {
+            Card {
+                Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator()
+                    Text(scan.progress)
+                    TextButton(onClick = importViewModel::resetState) { Text("Cancel") }
+                }
+            }
+        }
+        is ImportState.Error -> AlertDialog(
+            onDismissRequest = importViewModel::resetState,
+            title = { Text("Import Failed") },
+            text = { Text(scan.message) },
+            confirmButton = { TextButton(onClick = importViewModel::resetState) { Text("OK") } }
+        )
+        else -> Unit
+    }
+
     val importError by viewModel.importError.collectAsStateWithLifecycle()
+    val jsonReview by viewModel.jsonReview.collectAsStateWithLifecycle()
+
+    periodToDelete?.let { (item, generation) ->
+        DeletePeriodConfirmation(
+            item = item,
+            onCancel = { periodToDelete = null },
+            onConfirm = {
+                periodToDelete = null
+                viewModel.deleteEntry(item.entry.id, generation)
+            }
+        )
+    }
+    dayToReplace?.let { (day, generation) ->
+        AlertDialog(
+            onDismissRequest = { dayToReplace = null },
+            title = { Text("Copy Monday's Timetable?") },
+            text = { Text("This replaces the selected day's periods with Monday's schedule. Recorded attendance stays in History.") },
+            confirmButton = {
+                Button(onClick = {
+                    dayToReplace = null
+                    viewModel.copyFromMonday(day, generation)
+                }) { Text("Replace Day") }
+            },
+            dismissButton = { TextButton(onClick = { dayToReplace = null }) { Text("Cancel") } }
+        )
+    }
+
+    jsonReview?.let { review ->
+        AlertDialog(
+            onDismissRequest = viewModel::dismissJsonReview,
+            title = { Text("Review Timetable Times") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("These periods start outside the usual college hours. Import their times as written?")
+                    review.unusualPeriods.forEach { period ->
+                        val day = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat").getOrNull(period.dayOfWeek - 1)
+                        Text(listOfNotNull(day, period.subjectName, "${period.startTime} – ${period.endTime}").joinToString(" · "))
+                    }
+                }
+            },
+            confirmButton = { Button(onClick = viewModel::confirmJsonImport) { Text("Import") } },
+            dismissButton = { TextButton(onClick = viewModel::dismissJsonReview) { Text("Cancel") } }
+        )
+    }
 
     LaunchedEffect(uiState.isComplete) {
         if (uiState.isComplete) {
@@ -100,10 +177,10 @@ fun TimetableSetupScreen(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { 
-                showScreenshotOptions = !showScreenshotOptions 
-            }) {
-                Icon(if (showScreenshotOptions) Icons.Default.Close else Icons.Default.Add, contentDescription = "Options")
+            if (uiState.loaded) {
+                FloatingActionButton(onClick = { showScreenshotOptions = !showScreenshotOptions }) {
+                    Icon(if (showScreenshotOptions) Icons.Default.Close else Icons.Default.Add, contentDescription = "Options")
+                }
             }
         }
     ) { padding ->
@@ -142,7 +219,10 @@ fun TimetableSetupScreen(
                 ) {
                     Text("Periods", style = MaterialTheme.typography.titleMedium)
                     if (uiState.currentDay != 1) {
-                        TextButton(onClick = { viewModel.copyFromMonday() }) {
+                        TextButton(
+                            enabled = !uiState.isSaving,
+                            onClick = { dayToReplace = uiState.currentDay to uiState.semesterGeneration }
+                        ) {
                             Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text("Copy Mon")
@@ -166,7 +246,8 @@ fun TimetableSetupScreen(
                                     entryToEdit = item.entry
                                     showAddDialog = true
                                 },
-                                onDelete = { viewModel.deleteEntry(item.entry) }
+                                onDelete = { periodToDelete = item to uiState.semesterGeneration },
+                                deleteEnabled = !uiState.isSaving
                             )
                         }
                     }
@@ -185,55 +266,11 @@ fun TimetableSetupScreen(
             if (importError != null) {
                 AlertDialog(
                     onDismissRequest = { viewModel.clearImportError() },
-                    title = { Text("Import Failed") },
+                    title = { Text("Timetable Not Saved") },
                     text = { Text(importError!!) },
                     confirmButton = {
                         TextButton(onClick = { viewModel.clearImportError() }) { Text("OK") }
                     }
-                )
-            }
-
-            if (importState is ImportState.Analyzing) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.5f))
-                        .clickable(enabled = false) {}, // Intercept clicks
-                    contentAlignment = Alignment.Center
-                ) {
-                    Card(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            CircularProgressIndicator()
-                            Spacer(modifier = Modifier.height(16.dp))
-                            Text("Analyzing Timetable...")
-                        }
-                    }
-                }
-            } else if (importState is ImportState.Error) {
-                AlertDialog(
-                    onDismissRequest = { importViewModel.resetState() },
-                    title = { Text("Import Failed") },
-                    text = { Text((importState as ImportState.Error).message) },
-                    confirmButton = {
-                        TextButton(onClick = { importViewModel.resetState() }) {
-                            Text("OK")
-                        }
-                    }
-                )
-            } else if (importState is ImportState.Success) {
-                ScreenshotReviewScreen(
-                    drafts = (importState as ImportState.Success).draftEntries,
-                    subjects = uiState.mappedSubjects,
-                    onUpdateDraft = { index, draft -> importViewModel.updateDraft(index, draft) },
-                    onDeleteDraft = { index -> importViewModel.deleteDraft(index) },
-                    onImportConfirmed = { importViewModel.confirmImport() },
-                    onCancel = { importViewModel.resetState() }
                 )
             }
 
@@ -283,6 +320,8 @@ fun TimetableSetupScreen(
         AddPeriodDialog(
             subjects = uiState.mappedSubjects,
             initialEntry = entryToEdit,
+            selectedDay = uiState.currentDay,
+            dayEntries = uiState.dailyEntries.map { it.entry },
             initialSubjectCode = uiState.dailyEntries.find { it.entry.id == entryToEdit?.id }?.subjectCode,
             onDismiss = { showAddDialog = false },
             onConfirm = { entryId, start, end, code, customName, isAttendance ->
@@ -298,7 +337,7 @@ fun TimetableSetupScreen(
 }
 
 @Composable
-fun PeriodItem(item: TimetableItemModel, onClick: () -> Unit, onDelete: () -> Unit) {
+fun PeriodItem(item: TimetableItemModel, onClick: () -> Unit, onDelete: () -> Unit, deleteEnabled: Boolean = true) {
     Card(
         modifier = Modifier.fillMaxWidth().clickable { onClick() },
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -324,15 +363,28 @@ fun PeriodItem(item: TimetableItemModel, onClick: () -> Unit, onDelete: () -> Un
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                 )
             }
-            IconButton(onClick = onDelete) {
+            IconButton(onClick = onDelete, enabled = deleteEnabled) {
                 Icon(
                     Icons.Default.Delete, 
-                    contentDescription = "Delete", 
+                    contentDescription = "Delete period: ${item.subjectName}",
                     tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
                 )
             }
         }
     }
+}
+
+@Composable
+internal fun DeletePeriodConfirmation(item: TimetableItemModel, onCancel: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("Delete Period?") },
+        text = {
+            Text("${item.subjectName} (${item.entry.startTime} – ${item.entry.endTime}) will be removed from the active timetable. Recorded attendance stays in History.")
+        },
+        confirmButton = { Button(onClick = onConfirm) { Text("Delete Period") } },
+        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -342,12 +394,15 @@ fun AddPeriodDialog(
     initialEntry: TimetableEntryEntity?,
     initialSubjectCode: String?,
     onDismiss: () -> Unit,
-    onConfirm: (Long?, String, String, String?, String?, Boolean) -> Unit
+    onConfirm: (Long?, String, String, String?, String?, Boolean) -> Unit,
+    selectedDay: Int = initialEntry?.dayOfWeek ?: 1,
+    dayEntries: List<TimetableEntryEntity> = emptyList()
 ) {
     var isSubjectPeriod by remember { mutableStateOf(initialEntry?.subjectId != null || initialEntry == null) }
     
-    var startTime by remember { mutableStateOf(initialEntry?.startTime ?: "09:00 AM") }
-    var endTime by remember { mutableStateOf(initialEntry?.endTime ?: "10:00 AM") }
+    val periodDefaults = remember { TimetableTimes.defaults(initialEntry, selectedDay, dayEntries) }
+    var startTime by remember { mutableStateOf(periodDefaults.start) }
+    var endTime by remember { mutableStateOf(periodDefaults.end) }
     var selectedSubjectCode by remember { mutableStateOf(initialSubjectCode ?: subjects.firstOrNull()?.code ?: "") }
     var customEventName by remember { mutableStateOf(initialEntry?.customName ?: "") }
     var isAttendanceTracked by remember { mutableStateOf(initialEntry?.isAttendanceTracked ?: true) }
@@ -355,6 +410,24 @@ fun AddPeriodDialog(
     var expanded by remember { mutableStateOf(false) }
     var showStartPicker by remember { mutableStateOf(false) }
     var showEndPicker by remember { mutableStateOf(false) }
+    var pendingUnusualStart by remember { mutableStateOf<String?>(null) }
+    var timeError by remember { mutableStateOf<String?>(null) }
+    val day = initialEntry?.dayOfWeek ?: selectedDay
+
+    fun savePeriod(confirmedStart: String? = null) {
+        timeError = TimetableTimes.validationError(startTime, endTime, day, dayEntries, initialEntry?.id)
+        if (timeError != null) return
+        if (TimetableTimes.isUnusualStart(startTime) && confirmedStart != startTime) {
+            pendingUnusualStart = startTime
+            return
+        }
+        onConfirm(
+            initialEntry?.id, startTime, endTime,
+            selectedSubjectCode.takeIf { isSubjectPeriod },
+            customEventName.takeUnless { isSubjectPeriod },
+            isSubjectPeriod && isAttendanceTracked
+        )
+    }
 
     if (showStartPicker) {
         WheelTimePickerDialog(
@@ -362,6 +435,7 @@ fun AddPeriodDialog(
             onDismiss = { showStartPicker = false },
             onConfirm = {
                 startTime = it
+                timeError = null
                 showStartPicker = false
             }
         )
@@ -369,13 +443,38 @@ fun AddPeriodDialog(
 
     if (showEndPicker) {
         WheelTimePickerDialog(
-            initialTime = endTime,
+            initialTime = endTime.ifBlank { startTime },
             onDismiss = { showEndPicker = false },
             onConfirm = {
                 endTime = it
+                timeError = null
                 showEndPicker = false
             }
         )
+    }
+
+    if (showStartPicker || showEndPicker) return
+
+    val proposedStart = pendingUnusualStart
+    if (proposedStart != null) {
+        AlertDialog(
+            onDismissRequest = { pendingUnusualStart = null },
+            title = { Text("Unusual Start Time") },
+            text = { Text("$proposedStart is outside the usual college hours of 09:00 AM to 06:00 PM.") },
+            confirmButton = {
+                Button(onClick = {
+                    pendingUnusualStart = null
+                    savePeriod(confirmedStart = proposedStart)
+                }) { Text("Confirm") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    pendingUnusualStart = null
+                    showStartPicker = true
+                }) { Text("Edit Time") }
+            }
+        )
+        return
     }
 
     AlertDialog(
@@ -423,6 +522,7 @@ fun AddPeriodDialog(
                             modifier = Modifier
                                 .matchParentSize()
                                 .background(Color.Transparent)
+                                .semantics { contentDescription = "Edit start time" }
                                 .clickable { showStartPicker = true }
                         )
                     }
@@ -442,10 +542,16 @@ fun AddPeriodDialog(
                             modifier = Modifier
                                 .matchParentSize()
                                 .background(Color.Transparent)
+                                .semantics { contentDescription = "Edit end time" }
                                 .clickable { showEndPicker = true }
                         )
                     }
                 }
+
+                val guidance = timeError ?: if (endTime.isBlank()) {
+                    "A one-hour period would cross midnight. Choose an earlier start or a shorter same-day period."
+                } else null
+                guidance?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
 
                 if (isSubjectPeriod) {
                     ExposedDropdownMenuBox(
@@ -496,12 +602,7 @@ fun AddPeriodDialog(
             val canSave = if (isSubjectPeriod) selectedSubjectCode.isNotBlank() else customEventName.isNotBlank()
             Button(
                 enabled = canSave,
-                onClick = { 
-                    val codeToSave = if (isSubjectPeriod) selectedSubjectCode else null
-                    val nameToSave = if (!isSubjectPeriod) customEventName else null
-                    val trackToSave = if (isSubjectPeriod) isAttendanceTracked else false
-                    onConfirm(initialEntry?.id, startTime, endTime, codeToSave, nameToSave, trackToSave) 
-                }
+                onClick = { savePeriod() }
             ) {
                 Text("Save")
             }

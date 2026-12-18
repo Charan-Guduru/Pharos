@@ -21,6 +21,10 @@ import com.vnrvjiet.attendancemonitor.ui.components.AttendanceCard
 import com.vnrvjiet.attendancemonitor.ui.components.MoreSituationsSheet
 import com.vnrvjiet.attendancemonitor.ui.components.SummaryCard
 import com.vnrvjiet.attendancemonitor.util.TimeUtils
+import com.vnrvjiet.attendancemonitor.data.model.AttendanceRules
+import com.vnrvjiet.attendancemonitor.data.model.AttendanceStatus
+import com.vnrvjiet.attendancemonitor.data.model.displayName
+import com.vnrvjiet.attendancemonitor.data.repository.WholeDayPlan
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 
@@ -43,20 +47,28 @@ fun DashboardScreen(
         return
     }
 
+    val wholeDayPlan by viewModel.wholeDayPlan.collectAsStateWithLifecycle()
+    val actionError by viewModel.actionError.collectAsStateWithLifecycle()
+    wholeDayPlan?.let { plan ->
+        WholeDayConfirmation(plan, viewModel::markWholeDay, viewModel::cancelWholeDay)
+    }
+    actionError?.let { error ->
+        AlertDialog(onDismissRequest = viewModel::clearActionError, title = { Text("Attendance Not Saved") },
+            text = { Text(error) }, confirmButton = { TextButton(onClick = viewModel::clearActionError) { Text("OK") } })
+    }
+
     var selectedTab by remember { mutableIntStateOf(0) }
     var showMoreSheet by remember { mutableStateOf(false) }
     var selectedEntryId by remember { mutableStateOf<Long?>(null) }
     
     val dateFormatter = remember { SimpleDateFormat("dd MMM", Locale.getDefault()) }
-    val currentDate = remember { dateFormatter.format(Date()) }
+    val currentDate = dateFormatter.format(Date(uiState.selectedDate))
 
     if (showMoreSheet && selectedEntryId != null) {
         MoreSituationsSheet(
-            onStatusSelected = { status ->
-                viewModel.recordAttendance(selectedEntryId!!, status)
-            },
-            onMarkWholeDay = { status ->
-                viewModel.markWholeDay(status)
+            initialRemarks = uiState.timetable.find { it.entry.id == selectedEntryId }?.attendanceRecord?.remarks.orEmpty(),
+            onStatusSelected = { status, remarks ->
+                selectedEntryId?.let { viewModel.recordAttendance(it, status, remarks) }
             },
             onDismiss = {
                 showMoreSheet = false
@@ -127,7 +139,7 @@ fun LazyListScope.dailyTabContent(
 
     val nextEntryId = if (isTodaySelected) {
         val attendanceRequiredClasses = uiState.timetable
-            .filter { it.entry.isAttendanceTracked && it.subject?.isAttendanceSubject == true }
+            .filter { AttendanceRules.eligible(it.entry, it.subject) }
             .sortedBy { TimeUtils.parseTimeToMinutes(it.entry.startTime) }
         
         val runningClass = attendanceRequiredClasses.find { 
@@ -218,6 +230,19 @@ fun LazyListScope.dailyTabContent(
         }
     }
 
+    if (uiState.timetable.any { AttendanceRules.eligible(it.entry, it.subject) }) {
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { viewModel.reviewWholeDay(AttendanceStatus.ABSENT) }, modifier = Modifier.weight(1f)) {
+                    Text("Absent All Day")
+                }
+                OutlinedButton(onClick = { viewModel.reviewWholeDay(AttendanceStatus.HOLIDAY) }, modifier = Modifier.weight(1f)) {
+                    Text("Holiday All Day")
+                }
+            }
+        }
+    }
+
     if (uiState.isTimetableConfigured && uiState.timetable.isEmpty()) {
         item {
             Card(
@@ -255,7 +280,7 @@ fun LazyListScope.dailyTabContent(
             isNow = currentMinutes in startMinutes until endMinutes
         }
 
-        val isAttendanceRequired = item.entry.isAttendanceTracked && item.subject?.isAttendanceSubject == true
+        val isAttendanceRequired = AttendanceRules.eligible(item.entry, item.subject)
         val title = item.subject?.subjectName ?: item.entry.customName ?: "Unknown Event"
         val accentColor = item.subject?.color?.let { Color(it) } ?: MaterialTheme.colorScheme.surfaceVariant
 
@@ -389,7 +414,7 @@ fun WeeklyTimetableCard(item: DashboardItem) {
                     color = MaterialTheme.colorScheme.onSurface
                 )
             }
-            if (item.entry.isAttendanceTracked && item.subject?.isAttendanceSubject == true) {
+            if (AttendanceRules.eligible(item.entry, item.subject)) {
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f),
                     shape = RoundedCornerShape(8.dp)
@@ -405,4 +430,25 @@ fun WeeklyTimetableCard(item: DashboardItem) {
             }
         }
     }
+}
+
+@Composable
+internal fun WholeDayConfirmation(plan: WholeDayPlan, onConfirm: () -> Unit, onCancel: () -> Unit) {
+    val date = remember(plan.date) { SimpleDateFormat("EEE, dd MMM yyyy", Locale.getDefault()).format(Date(plan.date)) }
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("Mark Day ${plan.status.displayName()}?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("$date · ${plan.affectedCount} of ${plan.periods.size} eligible periods will change.")
+                if (plan.replacements > 0) Text("${plan.replacements} existing unverified ordinary attendance records will be replaced.")
+                if (plan.protectedCount > 0) Text("${plan.protectedCount} periods with verified records, special situations, remarks, or conflicting records will be kept.")
+                if (plan.affectedCount == 0) Text("There are no attendance records to change.")
+            }
+        },
+        confirmButton = {
+            Button(onClick = onConfirm, enabled = plan.affectedCount > 0) { Text("Apply ${plan.status.displayName()}") }
+        },
+        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } }
+    )
 }
