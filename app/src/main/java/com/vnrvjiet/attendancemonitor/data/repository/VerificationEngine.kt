@@ -20,13 +20,12 @@ class VerificationEngine(private val db: AppDatabase, private val context: Conte
         db.withTransaction {
             val localRecords = db.attendanceDao().getAllRecordsList()
             val timetable = db.timetableDao().getAllTimetableEntriesList()
-            val subjects = db.subjectDao().getAllSubjectsList()
+            val subjects = db.subjectDao().getCatalogue()
             val remoteData = AttendanceRules.officialTotals(db.eduPrimeAttendanceDao().getAllAttendanceList(), subjects)
-            val mappings = db.subjectMappingDao().getAllMappingsList()
             val snapshots = db.attendanceSnapshotDao().getAllSnapshotsList()
 
             val lastSyncedAt = remoteData.firstOrNull()?.lastSyncedAt ?: 0L
-            val mappingMap = mappings.associate { it.subjectCode to it.subjectName }
+            val mappingMap = subjects.associate { it.subjectCode to it.subjectName }
 
             val remoteRecords = remoteData.map {
                 com.vnrvjiet.attendancemonitor.data.model.EduPrimeAttendanceRecord(

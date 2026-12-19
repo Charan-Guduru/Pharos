@@ -102,9 +102,9 @@ class StatisticsViewModel(application: Application) : AndroidViewModel(applicati
 
     private val forecastInputs = combine(
         syncRepo.syncedAttendance, timetableRepo.getAllTimetableEntries(), subjectRepo.getAllSubjects(),
-        db.attendanceDao().observeActiveRecords(), db.subjectMappingDao().getAllMappings()
-    ) { remote, timetable, subjects, records, mappings ->
-        ForecastInputs(remote, timetable, subjects, records, mappings.associate { it.subjectCode to it.subjectName })
+        db.attendanceDao().observeActiveRecords()
+    ) { remote, timetable, subjects, records ->
+        ForecastInputs(remote, timetable, subjects, records, subjects.associate { it.subjectCode to it.subjectName })
     }
 
     internal val forecastState = forecastInputs.combine(selections) { inputs, selected -> inputs to selected }

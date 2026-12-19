@@ -84,7 +84,8 @@ internal data class ScreenshotDraft(
     val confirmed: Map<String, ScanAssignment> = emptyMap()
 ) {
     fun assignment(entry: DraftTimetableEntry) =
-        entry.override ?: confirmed[entry.key] ?: suggestions[entry.key]?.automatic
+        (entry.override ?: confirmed[entry.key] ?: suggestions[entry.key]?.automatic)
+            ?.takeUnless { it is ScanAssignment.Subject && subject(it.id) == null }
 
     fun subject(id: Long) = subjects.firstOrNull { it.id == id }
 

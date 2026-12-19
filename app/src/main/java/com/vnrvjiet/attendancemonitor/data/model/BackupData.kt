@@ -53,7 +53,5 @@ data class AppSettingsBackup(
     val attendanceAlerts: Boolean,
     val milestoneAlerts: Boolean,
     val mismatchAlerts: Boolean,
-    val theme: String,
-    val username: String,
-    val dob: String
+    val theme: String
 )

@@ -152,25 +152,5 @@ fun UpdateDialog(
             },
             shape = RoundedCornerShape(24.dp)
         )
-    } else if (updateState is UpdateState.Installing) {
-        AlertDialog(
-            onDismissRequest = { /* System handles installer UI */ },
-            title = {
-                Text(
-                    text = "Installing Update",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Text(
-                    text = "Handing off to Android Package Installer...",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-            },
-            confirmButton = {},
-            dismissButton = {},
-            shape = RoundedCornerShape(24.dp)
-        )
     }
 }

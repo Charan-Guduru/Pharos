@@ -29,7 +29,7 @@ fun SemesterSetupScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Semester Setup") }
+                title = { Text("Subject Names") }
             )
         }
     ) { padding ->
@@ -40,13 +40,13 @@ fun SemesterSetupScreen(
                 .padding(16.dp)
         ) {
             Text(
-                text = "We found new subject codes.",
+                text = "Name your active subjects",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = "Please enter their names to continue.",
+                text = "Saved names update existing timetable periods.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(bottom = 24.dp)
             )
@@ -55,7 +55,7 @@ fun SemesterSetupScreen(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                items(uiState.missingCodes) { code ->
+                items(uiState.codes, key = { it }) { code ->
                     Column {
                         Text(
                             text = code,
@@ -65,7 +65,7 @@ fun SemesterSetupScreen(
                             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
                         OutlinedTextField(
-                            value = uiState.mappings[code] ?: "",
+                            value = uiState.edits[code] ?: uiState.names[code].orEmpty(),
                             onValueChange = { viewModel.updateMapping(code, it) },
                             placeholder = { Text("e.g. Mathematics - III") },
                             modifier = Modifier.fillMaxWidth(),
@@ -77,8 +77,10 @@ fun SemesterSetupScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            val canSave = uiState.missingCodes.isNotEmpty() && 
-                         uiState.missingCodes.all { uiState.mappings[it]?.trim()?.isNotEmpty() == true }
+            uiState.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            if (uiState.codes.isEmpty()) Text("Sync EduPrime to load your subject codes.")
+            val canSave = uiState.codes.isNotEmpty() &&
+                (uiState.names + uiState.edits).values.all { it.isNotBlank() }
 
             Button(
                 onClick = { viewModel.saveMappings() },

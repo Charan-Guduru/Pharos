@@ -52,37 +52,6 @@ class SemesterRepository(private val db: AppDatabase) {
         if (next != state) dao.saveState(next)
     }
 
-    internal suspend fun refreshPortalNames(
-        incoming: PortalSemesterAttendance,
-        previous: List<EduPrimeAttendanceEntity>,
-        now: Long
-    ) {
-        val managed = (dao.getState()?.generation ?: 0L) > 0L
-        val old = previous.associateBy { it.subjectCode }
-        val mappings = db.subjectMappingDao().getAllMappingsList().associateBy { it.subjectCode }
-        val subjects = db.subjectDao().getAllSubjectsList().associateBy { it.subjectCode }
-        for (remote in incoming.records) {
-            val code = remote.subjectCode
-            val name = remote.subjectName
-            val mapping = mappings[code]
-            val oldName = old[code]?.subjectName ?: code
-            if (mapping == null && managed) {
-                db.subjectMappingDao().insertAll(listOf(SubjectMappingEntity(code, name, now, now)))
-            } else if (mapping != null && mapping.subjectName != name && name != code &&
-                (mapping.subjectName == oldName || mapping.subjectName == code)) {
-                db.subjectMappingDao().update(mapping.copy(subjectName = name, updatedAt = now))
-            }
-            val subject = subjects[code]
-            if (subject == null && managed) {
-                db.subjectDao().insertSubject(SubjectEntity(subjectCode = code, subjectName = name,
-                    facultyName = "", roomNumber = "", color = 0xFF2196F3.toInt(), isAttendanceSubject = true))
-            } else if (subject != null && name != code && subject.subjectName != name &&
-                (subject.subjectName == oldName || subject.subjectName == code)) {
-                db.subjectDao().updateSubject(subject.copy(subjectName = name))
-            }
-        }
-    }
-
     internal suspend fun postpone(key: String) {
         val state = dao.getState() ?: return
         if (state.candidateKey == key) dao.saveState(state.copy(postponed = true))
@@ -124,6 +93,14 @@ class SemesterRepository(private val db: AppDatabase) {
                 archivedAt = now, portalId = dao.getState()?.portalId, cumulativeJson = gson.toJson(current),
                 mappingsJson = gson.toJson(mappings), snapshotsJson = gson.toJson(snapshots)
             ))
+            val historicalLinks = db.timetableDao().getAllTimetableEntriesList().mapNotNull { it.subjectId }.distinct()
+            for (id in historicalLinks) {
+                val subject = db.subjectDao().getSubject(id) ?: continue
+                if (subject.archiveId != null) {
+                    val copy = db.subjectDao().insertSubject(subject.copy(id = 0, archiveId = archiveId))
+                    db.timetableDao().reassignActiveSubject(id, copy)
+                }
+            }
             db.timetableDao().archiveActive(archiveId)
             db.subjectDao().archiveActive(archiveId)
         }

@@ -1,17 +1,15 @@
 package com.vnrvjiet.attendancemonitor.data.repository
 
 import android.app.DownloadManager
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.net.Uri
 import android.os.Environment
 import android.util.Log
 import android.app.PendingIntent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.content.FileProvider
 import com.vnrvjiet.attendancemonitor.BuildConfig
 import com.vnrvjiet.attendancemonitor.MainActivity
@@ -19,8 +17,12 @@ import com.vnrvjiet.attendancemonitor.R
 import com.vnrvjiet.attendancemonitor.data.model.GitHubRelease
 import com.vnrvjiet.attendancemonitor.data.model.UpdateManifest
 import com.vnrvjiet.attendancemonitor.data.remote.UpdateApi
-import com.vnrvjiet.attendancemonitor.data.repository.SettingsRepository
-import com.vnrvjiet.attendancemonitor.util.NotificationHelper
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,13 +41,13 @@ sealed class UpdateState {
     data class Error(val message: String) : UpdateState()
     data class Downloading(val progress: Int) : UpdateState()
     data class ReadyToInstall(val uri: Uri, val manifest: UpdateManifest) : UpdateState()
-    object Installing : UpdateState()
     data class DownloadFailed(val message: String) : UpdateState()
 }
 
 class UpdateRepository private constructor(private val context: Context) {
 
     private val TAG = "UpdateRepository"
+    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     companion object {
         @Volatile
@@ -88,7 +90,7 @@ class UpdateRepository private constructor(private val context: Context) {
             if (response.isSuccessful) {
                 val release = response.body()
                 if (release != null) {
-                    val manifest = parseGitHubRelease(release)
+                    val manifest = parseGitHubRelease(release, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
                     if (manifest != null) {
                         val currentVersionCode = BuildConfig.VERSION_CODE
                         if (manifest.versionCode > currentVersionCode) {
@@ -111,65 +113,14 @@ class UpdateRepository private constructor(private val context: Context) {
             } else {
                 if (manualCheck) _updateState.value = UpdateState.Error("GitHub API Error: ${response.code()}")
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Update check failed", e)
             if (manualCheck) {
                 _updateState.value = UpdateState.Error("Unable to check for updates. Please try again later.")
             }
         }
-    }
-
-    private fun parseGitHubRelease(release: GitHubRelease): UpdateManifest? {
-        // 1. Extract versionCode from name or tag
-        // Regex looks for numbers in parentheses, e.g. "Pharos v1.1.0 (12)" -> 12
-        val codeRegex = "\\((\\d+)\\)".toRegex()
-        val codeMatch = codeRegex.find(release.name) ?: codeRegex.find(release.tagName)
-        val remoteVersionCode = codeMatch?.groupValues?.get(1)?.toIntOrNull() 
-
-        // 2. Find APK asset
-        val apkAsset = release.assets.find { it.name.endsWith(".apk", ignoreCase = true) }
-            ?: return null
-
-        val remoteVersionName = release.tagName.removePrefix("v")
-
-        // 3. Fallback logic: If versionCode is not in title, use semantic comparison of versionName
-        val finalVersionCode = if (remoteVersionCode != null) {
-            remoteVersionCode
-        } else {
-            // If we can't find a versionCode, we compare versionNames.
-            // If remote is newer semantically, we return a "fake" high versionCode
-            // to trigger the update check 'manifest.versionCode > currentVersionCode'
-            if (isNewerVersion(remoteVersionName, BuildConfig.VERSION_NAME)) {
-                BuildConfig.VERSION_CODE + 1
-            } else {
-                BuildConfig.VERSION_CODE
-            }
-        }
-
-        return UpdateManifest(
-            versionCode = finalVersionCode,
-            versionName = remoteVersionName,
-            downloadUrl = apkAsset.downloadUrl,
-            releaseNotes = release.body
-        )
-    }
-
-    private fun isNewerVersion(remote: String, local: String): Boolean {
-        try {
-            val remoteParts = remote.split(".").mapNotNull { it.toIntOrNull() }
-            val localParts = local.split(".").mapNotNull { it.toIntOrNull() }
-            
-            val maxLength = maxOf(remoteParts.size, localParts.size)
-            for (i in 0 until maxLength) {
-                val r = remoteParts.getOrElse(i) { 0 }
-                val l = localParts.getOrElse(i) { 0 }
-                if (r > l) return true
-                if (r < l) return false
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Version comparison failed", e)
-        }
-        return false
     }
 
     private suspend fun handleAutomaticUpdateDetection(manifest: UpdateManifest) {
@@ -225,72 +176,61 @@ class UpdateRepository private constructor(private val context: Context) {
     }
 
     fun downloadAndInstallUpdate(manifest: UpdateManifest) {
+        if (_updateState.value is UpdateState.Downloading) return
         _updateState.value = UpdateState.Downloading(0)
-        
-        val downloadManager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        val uri = Uri.parse(manifest.downloadUrl)
-        
-        val fileName = "pharos_update_${manifest.versionName}.apk"
-        val file = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), fileName)
-        if (file.exists()) {
-            file.delete()
-        }
+        downloadScope.launch {
+            val downloadManager = context.getSystemService(DownloadManager::class.java)
+            var downloadId: Long? = null
+            try {
+                val directory = checkNotNull(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS))
+                val fileName = "pharos_update.apk"
+                val file = File(directory, fileName)
+                check(!file.exists() || file.delete())
 
-        val request = DownloadManager.Request(uri)
-            .setTitle("Downloading Pharos Update")
-            .setDescription("Version ${manifest.versionName}")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, fileName)
-            .setAllowedOverMetered(true)
-            .setAllowedOverRoaming(true)
-
-        val downloadId = downloadManager.enqueue(request)
-
-        val onComplete = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context, intent: Intent) {
-                val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
-                if (downloadId == id) {
-                    val query = DownloadManager.Query().setFilterById(downloadId)
-                    val cursor = downloadManager.query(query)
-                    if (cursor != null && cursor.moveToFirst()) {
-                        val statusIndex = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS)
-                        if (statusIndex >= 0) {
-                            val status = cursor.getInt(statusIndex)
-                            if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                                // Double-check file existence at our known path
-                                if (file.exists()) {
-                                    val contentUri = FileProvider.getUriForFile(
-                                        context, 
-                                        "${BuildConfig.APPLICATION_ID}.fileprovider", 
-                                        file
-                                    )
-                                    _updateState.value = UpdateState.ReadyToInstall(contentUri, manifest)
-                                    // We don't call installApk immediately to give UI a chance to transition
-                                } else {
-                                    _updateState.value = UpdateState.DownloadFailed("Update file missing after download")
-                                }
-                            } else {
-                                _updateState.value = UpdateState.DownloadFailed("Download interrupted")
-                            }
-                        }
-                        cursor.close()
+                val request = DownloadManager.Request(Uri.parse(manifest.downloadUrl))
+                    .setTitle("Downloading Pharos update")
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, fileName)
+                    .setAllowedOverMetered(true)
+                    .setAllowedOverRoaming(true)
+                downloadId = downloadManager.enqueue(request)
+                val query = DownloadManager.Query().setFilterById(downloadId)
+                while (true) {
+                    val status = downloadManager.query(query)?.use { cursor ->
+                        check(cursor.moveToFirst())
+                        cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                    } ?: error("Update download is missing")
+                    when (status) {
+                        DownloadManager.STATUS_SUCCESSFUL -> break
+                        DownloadManager.STATUS_FAILED -> error("Update download failed")
+                        else -> delay(500)
                     }
-                    context.unregisterReceiver(this)
                 }
+
+                @Suppress("DEPRECATION")
+                val apk = context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
+                if (apk == null || apk.packageName != BuildConfig.APPLICATION_ID ||
+                    PackageInfoCompat.getLongVersionCode(apk) <= BuildConfig.VERSION_CODE
+                ) {
+                    downloadManager.remove(downloadId)
+                    _updateState.value = UpdateState.DownloadFailed("The downloaded APK cannot update this app.")
+                    return@launch
+                }
+                val uri = FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.fileprovider", file)
+                _updateState.value = UpdateState.ReadyToInstall(uri, manifest)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                downloadId?.let { runCatching { downloadManager.remove(it) } }
+                Log.e(TAG, "Update download failed", e)
+                _updateState.value = UpdateState.DownloadFailed("Could not download the update. Please try again.")
             }
         }
-        
-        // Use RECEIVER_EXPORTED for system broadcasts on API 33+
-        ContextCompat.registerReceiver(
-            context, 
-            onComplete, 
-            IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE), 
-            ContextCompat.RECEIVER_EXPORTED
-        )
     }
 
     fun installUpdate(uri: Uri) {
-        _updateState.value = UpdateState.Installing
+        val ready = _updateState.value as? UpdateState.ReadyToInstall ?: return
+        if (uri != ready.uri) return
         try {
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
@@ -303,4 +243,30 @@ class UpdateRepository private constructor(private val context: Context) {
             _updateState.value = UpdateState.DownloadFailed("Could not launch package installer")
         }
     }
+}
+
+internal fun parseGitHubRelease(release: GitHubRelease, localName: String, localCode: Int): UpdateManifest? {
+    // GitHub can omit the release title and notes.
+    val versionPattern = Regex("""[vV]?(\d+(?:\.\d+)*)(?:\s+\(\d+\))?""")
+    val tag = release.tagName?.trim() ?: return null
+    val remoteName = versionPattern.matchEntire(tag)?.groupValues?.get(1) ?: return null
+    val remote = remoteName.split('.').map { it.toIntOrNull() ?: return null }
+    val local = localName.split('.').map { it.toIntOrNull() ?: return null }
+    val codePattern = Regex("""\((\d+)\)""")
+    val explicitCode = release.name?.let(codePattern::find) ?: codePattern.find(tag)
+    val code = if (explicitCode != null) {
+        explicitCode.groupValues[1].toIntOrNull()?.takeIf { it > 0 } ?: return null
+    } else {
+        val differingIndex = (0 until maxOf(remote.size, local.size)).firstOrNull {
+            remote.getOrElse(it) { 0 } != local.getOrElse(it) { 0 }
+        }
+        if (differingIndex != null && remote.getOrElse(differingIndex) { 0 } > local.getOrElse(differingIndex) { 0 }) {
+            localCode + 1
+        } else localCode
+    }
+    val apk = release.assets.orEmpty().firstOrNull {
+        it.name?.endsWith(".apk", ignoreCase = true) == true &&
+            it.downloadUrl?.startsWith("https://github.com/", ignoreCase = true) == true
+    } ?: return null
+    return UpdateManifest(code, remoteName, requireNotNull(apk.downloadUrl), release.body.orEmpty())
 }

@@ -20,6 +20,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.room.withTransaction
 import com.vnrvjiet.attendancemonitor.data.local.AppDatabase
 import com.vnrvjiet.attendancemonitor.data.repository.*
 import com.vnrvjiet.attendancemonitor.ui.components.UpdateDialog
@@ -49,6 +50,17 @@ class MainActivity : FragmentActivity() {
         settingsRepository = SettingsRepository.getInstance(applicationContext)
         val updateRepository = UpdateRepository.getInstance(applicationContext)
         
+        lifecycleScope.launch {
+            try {
+                val database = AppDatabase.getDatabase(applicationContext)
+                database.withTransaction { SubjectMappingRepository(database).reconcile() }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (_: Exception) {
+                android.util.Log.w(SyncRepository.SYNC_LOG_TAG, "phase=subject_reconciliation outcome=failed")
+            }
+        }
+
         // Connectivity Listener to trigger sync when internet returns
         setupConnectivityListener()
 
@@ -91,7 +103,7 @@ class MainActivity : FragmentActivity() {
                 ) {
                     AppNavigation()
                     
-                    if (updateState is UpdateState.Available || updateState is UpdateState.Downloading || updateState is UpdateState.ReadyToInstall || updateState is UpdateState.DownloadFailed || updateState is UpdateState.Installing) {
+                    if (updateState is UpdateState.Available || updateState is UpdateState.Downloading || updateState is UpdateState.ReadyToInstall || updateState is UpdateState.DownloadFailed) {
                         UpdateDialog(
                             updateState = updateState,
                             onDownload = { manifest -> updateRepository.downloadAndInstallUpdate(manifest) },

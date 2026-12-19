@@ -14,6 +14,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import com.vnrvjiet.attendancemonitor.data.repository.distinctSubjectCodes
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -40,6 +42,38 @@ class ScreenshotImportViewModel(application: Application) : AndroidViewModel(app
     private var scan: Job? = null
     @Volatile private var scanSequence = 0L
 
+    init {
+        viewModelScope.launch {
+            combine(db.subjectDao().getAllSubjects(), db.semesterDao().observeState()) { _, _ -> loadCatalogue() }
+                .collect { (generation, subjects) ->
+                    _state.update { state ->
+                        if (state !is ImportState.Review || state.busy) state
+                        else if (state.draft.generation != generation) {
+                            ImportState.Error("The active semester changed. Scan the timetable again.")
+                        } else if (state.draft.subjects != subjects) {
+                            val draft = state.draft.copy(subjects = subjects,
+                                suggestions = suggest(state.draft.table, generation, subjects))
+                            state.copy(draft = draft, plan = null)
+                        } else state
+                    }
+                }
+        }
+    }
+
+    private suspend fun loadCatalogue(): Pair<Long, List<ScanSubject>> = db.withTransaction {
+        val generation = db.semesterDao().getState()?.generation ?: 0L
+        val remote = db.eduPrimeAttendanceDao().getAllAttendanceList().associateBy { it.subjectCode }
+        generation to db.subjectDao().getCatalogue().distinctSubjectCodes().map {
+            ScanSubject(it.id, it.subjectCode, it.subjectName, remote[it.subjectCode]?.subjectName ?: it.subjectName,
+                it.isAttendanceSubject)
+        }.sortedBy { it.name }
+    }
+
+    private fun suggest(table: ScanTable, generation: Long, subjects: List<ScanSubject>): Map<String, ScanSuggestion> {
+        val matcher = ScreenshotSubjectMatcher(subjects, readAliases(generation))
+        return table.entries.distinctBy { it.key }.associate { it.key to matcher.suggest(it.text) }
+    }
+
     fun resetState() {
         if ((_state.value as? ImportState.Review)?.busy == true) return
         scanSequence++
@@ -53,24 +87,19 @@ class ScreenshotImportViewModel(application: Application) : AndroidViewModel(app
         _state.value = ImportState.Analyzing("Preparing image")
         scan = viewModelScope.launch {
             try {
-                val (generation, catalogue) = db.withTransaction {
-                    val generation = db.semesterDao().getState()?.generation ?: 0L
-                    val mappings = db.subjectMappingDao().getAllMappingsList().associate { it.subjectCode to it.subjectName }
-                    generation to db.subjectDao().getAllSubjectsList().map {
-                        ScanSubject(it.id, it.subjectCode, mappings[it.subjectCode] ?: it.subjectName,
-                            it.subjectName, it.isAttendanceSubject)
-                    }.sortedBy { it.name }
-                }
+                val generation = db.semesterDao().getState()?.generation ?: 0L
                 val table = ScreenshotOcr.extract(getApplication(), uri) { progress ->
                     _state.update { state ->
                         if (sequence == scanSequence && state is ImportState.Analyzing) ImportState.Analyzing(progress)
                         else state
                     }
                 }
-                val suggestions = withContext(Dispatchers.Default) {
-                    val matcher = ScreenshotSubjectMatcher(catalogue, readAliases(generation))
-                    table.entries.distinctBy { it.key }.associate { it.key to matcher.suggest(it.text) }
+                val (latest, catalogue) = loadCatalogue()
+                if (latest != generation) {
+                    _state.value = ImportState.Error("The active semester changed. Scan the timetable again.")
+                    return@launch
                 }
+                val suggestions = withContext(Dispatchers.Default) { suggest(table, generation, catalogue) }
                 _state.value = ImportState.Review(ScreenshotDraft(generation, table, catalogue, suggestions))
             } catch (exception: CancellationException) {
                 throw exception

@@ -281,7 +281,7 @@ fun LazyListScope.dailyTabContent(
         }
 
         val isAttendanceRequired = AttendanceRules.eligible(item.entry, item.subject)
-        val title = item.subject?.subjectName ?: item.entry.customName ?: "Unknown Event"
+        val title = item.subject?.subjectName ?: item.entry.customName ?: if (item.entry.subjectId != null) "Subject needs correction" else "Unknown Event"
         val accentColor = item.subject?.color?.let { Color(it) } ?: MaterialTheme.colorScheme.surfaceVariant
 
         AttendanceCard(
@@ -408,7 +408,7 @@ fun WeeklyTimetableCard(item: DashboardItem) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = item.subject?.subjectName ?: item.entry.customName ?: "Unknown Event",
+                    text = item.subject?.subjectName ?: item.entry.customName ?: if (item.entry.subjectId != null) "Subject needs correction" else "Unknown Event",
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface

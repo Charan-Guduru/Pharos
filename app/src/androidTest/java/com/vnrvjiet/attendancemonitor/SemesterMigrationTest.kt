@@ -47,6 +47,7 @@ class SemesterMigrationTest {
                 val record = database.attendanceDao().getAllRecordsList().single()
                 assertEquals(99L, record.id)
                 assertEquals(4L, record.timetableEntryId)
+                assertEquals("Legacy remark", record.remarks)
                 assertEquals(if (version >= 7) "Evidence" else null, record.verificationMessage)
                 assertEquals("mapped", database.subjectMappingDao().getAllMappingsList().single().subjectName)
                 val snapshots = database.attendanceSnapshotDao().getAllSnapshotsList()
@@ -79,7 +80,7 @@ class SemesterMigrationTest {
             db.execSQL("INSERT INTO timetable VALUES (5, 1, '12:00 PM', '01:00 PM', NULL, 'Lunch', 0)")
         }
         val messageValue = if (version >= 7) ", 'Evidence'" else ""
-        db.execSQL("INSERT INTO attendance_records VALUES (99, 1, 4, 'PRESENT', 'PENDING', 'VERIFIED', NULL, 2$messageValue)")
+        db.execSQL("INSERT INTO attendance_records VALUES (99, 1, 4, 'PRESENT', 'PENDING', 'VERIFIED', 'Legacy remark', 2$messageValue)")
         db.execSQL("INSERT INTO subject_mappings VALUES ('OLD', 'mapped', 1, 2)")
         if (version >= 6) db.execSQL("INSERT INTO attendance_snapshots VALUES ('OLD', 2, 1, 2)")
     }

@@ -29,7 +29,7 @@ class BackupRepository(
             subjectMappings = mappings.getAllMappingsList(),
             settings = AppSettingsBackup(
                 settingsRepo.autoSync.value, settingsRepo.attendanceAlerts.value, settingsRepo.milestoneAlerts.value,
-                settingsRepo.mismatchAlerts.value, settingsRepo.theme.value, settingsRepo.getUsername(), settingsRepo.getDob()
+                settingsRepo.mismatchAlerts.value, settingsRepo.theme.value
             ),
             subjects = savedSubjects,
             timetable = savedTimetable,
@@ -50,9 +50,22 @@ class BackupRepository(
     suspend fun restoreFromJson(json: String): Result<Unit> {
         return try {
             val raw = JsonParser.parseString(json).asJsonObject
+            val version = raw.getAsJsonPrimitive("version")
+            require(version != null && version.isNumber && version.asString in setOf("1", "2", "3")) {
+                "Unsupported backup version."
+            }
             val backup = gson.fromJson(raw, BackupData::class.java)
-            require(backup.version in 1..3) { "Unsupported backup version." }
             val restoredSettings = requireNotNull(backup.settings) { "Backup settings are missing." }
+            require(restoredSettings.theme in setOf("System", "Light", "Dark")) { "Invalid backup theme." }
+            require(backup.subjectMappings.map { it.subjectCode }.toSet().size == backup.subjectMappings.size) {
+                "This backup contains conflicting subject mappings."
+            }
+            val portalAttendance = backup.portalAttendance.orEmpty()
+            val snapshots = backup.verificationSnapshots.orEmpty()
+            require(portalAttendance.map { it.subjectCode }.toSet().size == portalAttendance.size &&
+                snapshots.map { it.subjectCode }.toSet().size == snapshots.size) {
+                "This backup contains conflicting portal records."
+            }
             SyncRepository.coordinator.withExclusiveAccess {
                 settingsRepo.isRestoringBackup = true
                 try {
@@ -73,13 +86,11 @@ class BackupRepository(
                             2 -> restorePortable(backup)
                         }
                         mappings.insertAll(backup.subjectMappings)
-                        database.eduPrimeAttendanceDao().syncAttendance(backup.portalAttendance.orEmpty())
-                        database.attendanceSnapshotDao().updateSnapshot(backup.verificationSnapshots.orEmpty())
+                        database.eduPrimeAttendanceDao().syncAttendance(portalAttendance)
+                        SubjectMappingRepository(database).reconcile()
+                        database.attendanceSnapshotDao().updateSnapshot(snapshots)
                         semesters.saveState(SemesterStateEntity(generation = generation + 1, portalId = backup.portalSemesterId))
                         database.notificationDao().resolveSemesterNotifications()
-                    }
-                    if (settingsRepo.getUsername().isEmpty() && restoredSettings.username.isNotBlank()) {
-                        settingsRepo.saveCredentials(restoredSettings.username, "", restoredSettings.dob)
                     }
                     settingsRepo.setAutoSync(restoredSettings.autoSync)
                     settingsRepo.setAttendanceAlerts(restoredSettings.attendanceAlerts)
@@ -107,18 +118,28 @@ class BackupRepository(
         require(archives.distinctBy { it.id }.size == archives.size)
         require(savedSubjects.distinctBy { it.id }.size == savedSubjects.size)
         require(savedTimetable.distinctBy { it.id }.size == savedTimetable.size)
+        require(records.distinctBy { it.id }.size == records.size) {
+            "This backup contains conflicting attendance record IDs."
+        }
         val archiveIds = archives.associate { it.id to semesters.insertArchive(it.copy(id = 0)) }
-        val subjectArchive = savedSubjects.associate { it.id to it.archiveId }
         val subjectIds = savedSubjects.associate { subject ->
             subject.id to subjects.insertSubject(subject.copy(id = 0, archiveId = subject.archiveId?.let(archiveIds::getValue)))
         }
+        val originals = savedSubjects.associateBy { it.id }
+        val historicalCopies = mutableMapOf<Pair<Long, Long>, Long>()
         val entryIds = savedTimetable.associate { entry ->
-            require(entry.subjectId == null || subjectArchive[entry.subjectId] == entry.archiveId) {
-                "A timetable entry references a different semester."
+            val archive = entry.archiveId
+            val subjectId = entry.subjectId?.let { id ->
+                val original = originals.getValue(id)
+                if (archive != null && original.archiveId != archive) {
+                    historicalCopies.getOrPut(id to archive) {
+                        subjects.insertSubject(original.copy(id = 0, archiveId = archiveIds.getValue(archive)))
+                    }
+                } else subjectIds.getValue(id)
             }
+            // A stale link in an active period is kept for explicit correction in Timetable Setup.
             entry.id to timetable.insertTimetableEntry(entry.copy(
-                id = 0, subjectId = entry.subjectId?.let(subjectIds::getValue),
-                archiveId = entry.archiveId?.let(archiveIds::getValue)
+                id = 0, subjectId = subjectId, archiveId = archive?.let(archiveIds::getValue)
             ))
         }
         records.forEach { record ->

@@ -50,7 +50,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val attendanceRepo = RoomAttendanceRepository(db.attendanceDao())
     private val dashboardAttendance = DashboardAttendanceRepository(db)
     private val settingsRepo = SettingsRepository.getInstance(application)
-    private val mappingDao = db.subjectMappingDao()
     private val eduPrimeDao = db.eduPrimeAttendanceDao()
 
     private val currentDayOfWeek: Int
@@ -81,17 +80,13 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             subjectRepo.getAllSubjects(),
             attendanceRepo.getRecordsForDate(selectedDayMidnight),
             eduPrimeDao.getAllAttendance(),
-            mappingDao.getAllMappings(),
             settingsRepo.lastVerified
         ) { params ->
             val allEntries = params[0] as List<TimetableEntryEntity>
             val subjects = params[1] as List<SubjectEntity>
             val records = params[2] as List<AttendanceRecordEntity>
             val remoteData = params[3] as List<EduPrimeAttendanceEntity>
-            val mappings = params[4] as List<SubjectMappingEntity>
-            val lastVerified = params[5] as Long
-
-            val mappingMap = mappings.associate { it.subjectCode to it.subjectName }
+            val lastVerified = params[4] as Long
             
             val allDashboardItems = allEntries.map { entry ->
                 val subject = if (entry.subjectId != null) subjects.find { it.id == entry.subjectId } else null
@@ -102,11 +97,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 
                 val remote = if (subject != null) remoteData.find { it.subjectCode == subject.subjectCode } else null
                 
-                val mappedSubject = subject?.copy(
-                    subjectName = mappingMap[subject.subjectCode] ?: subject.subjectName
-                )
-                
-                DashboardItem(entry, mappedSubject, record, remote)
+                DashboardItem(entry, subject, record, remote)
             }
 
             val filteredItems = allDashboardItems.filter { it.entry.dayOfWeek == selectedDay }

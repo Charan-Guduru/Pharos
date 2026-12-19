@@ -46,7 +46,33 @@ class ScreenshotTimetableInstrumentedTest {
         val file = kotlin.io.path.createTempFile(context.cacheDir.toPath(), "timetable-", ".png").toFile()
         try {
             file.writeBytes(bytes)
-            verify(ScreenshotOcr.extract(context, android.net.Uri.fromFile(file)) {})
+            val table = ScreenshotOcr.extract(context, android.net.Uri.fromFile(file)) {}
+            verify(table)
+            assertEquals((1..6).toSet(), table.entries.map { it.day }.toSet())
+
+            val catalogue = listOf(
+                ScanSubject(1, "C01", "Web Technology", "Web Technology", true),
+                ScanSubject(2, "C02", "Machine Learning Applications", "Machine Learning Applications", true),
+                ScanSubject(3, "C03", "Data Engineering", "Data Engineering", true),
+                ScanSubject(4, "C04", "Ancient Wisdom", "Ancient Wisdom", true),
+                ScanSubject(5, "C05", "DE&ML Lab", "DE&ML Lab", true),
+                ScanSubject(6, "C06", "WT Lab", "WT Lab", true)
+            )
+            val matcher = ScreenshotSubjectMatcher(catalogue)
+            val automatic = mapOf("WT" to 1L, "MLA" to 2L, "DE" to 3L, "Ancient Wisdom (AW)" to 4L)
+                .mapKeys { scannedSubjectKey(it.key) }
+            for (entry in table.entries) {
+                val suggestion = matcher.suggest(entry.text)
+                val subjectId = automatic[scannedSubjectKey(entry.text)]
+                when {
+                    subjectId != null -> assertEquals(entry.text, ScanAssignment.Subject(subjectId), suggestion.automatic)
+                    suggestion.automatic == ScanAssignment.Event("Lunch") -> {
+                        assertEquals(780, table.time(entry).start)
+                        assertEquals(820, table.time(entry).end)
+                    }
+                    else -> assertNull(entry.text, suggestion.automatic)
+                }
+            }
         } finally {
             file.delete()
         }

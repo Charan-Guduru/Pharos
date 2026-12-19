@@ -55,7 +55,7 @@ internal class DashboardAttendanceRepository(private val db: AppDatabase) {
     }
 
     private suspend fun eligibleEntries(weekday: Int): List<TimetableEntryEntity> {
-        val subjects = db.subjectDao().getAllSubjectsList().associateBy { it.id }
+        val subjects = db.subjectDao().getCatalogue().associateBy { it.id }
         return db.timetableDao().getAllTimetableEntriesList().filter {
             it.dayOfWeek == weekday && AttendanceRules.eligible(it, subjects[it.subjectId])
         }

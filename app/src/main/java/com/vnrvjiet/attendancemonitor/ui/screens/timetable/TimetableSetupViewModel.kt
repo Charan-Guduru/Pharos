@@ -17,6 +17,7 @@ import com.vnrvjiet.attendancemonitor.data.model.BackupData
 import com.vnrvjiet.attendancemonitor.data.model.PortableTimetableEntry
 import com.vnrvjiet.attendancemonitor.data.model.TimetableReferenceData
 import com.vnrvjiet.attendancemonitor.data.repository.SubjectMappingRepository
+import com.vnrvjiet.attendancemonitor.data.repository.distinctSubjectCodes
 import com.vnrvjiet.attendancemonitor.util.TimeUtils
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -34,7 +35,8 @@ data class TimetableSetupUiState(
 data class TimetableItemModel(
     val entry: TimetableEntryEntity,
     val subjectName: String,
-    val subjectCode: String?
+    val subjectCode: String?,
+    val needsSubjectCorrection: Boolean = false
 )
 
 data class SubjectDisplayModel(
@@ -45,16 +47,27 @@ data class SubjectDisplayModel(
 internal data class JsonTimetableReview(
     val entries: List<PortableTimetableEntry>,
     val mappings: List<SubjectMappingEntity>,
-    val semesterGeneration: Long
+    val semesterGeneration: Long,
+    val newCodes: Set<String> = emptySet(),
+    val blockedCodes: Set<String> = emptySet()
 ) {
     val unusualPeriods = entries.filter { TimetableTimes.isUnusualStart(it.startTime) }
+
+    fun withCatalogue(codes: Set<String>, hasPortal: Boolean): JsonTimetableReview {
+        val unknown = entries.mapNotNull { it.associatedCode() }.toSet() - codes
+        return copy(newCodes = if (hasPortal) emptySet() else unknown,
+            blockedCodes = if (hasPortal) unknown else emptySet())
+    }
 }
+
+private fun PortableTimetableEntry.associatedCode() =
+    subjectCode.takeUnless { it.isBlank() || it.equals("UNKNOWN", ignoreCase = true) }
 
 class TimetableSetupViewModel(application: Application) : AndroidViewModel(application) {
     private val db = AppDatabase.getDatabase(application)
     private val timetableRepo = RoomTimetableRepository(db)
     private val subjectRepo = RoomSubjectRepository(db.subjectDao())
-    private val mappingRepo = SubjectMappingRepository(db.subjectMappingDao())
+    private val mappingRepo = SubjectMappingRepository(db)
 
     private val gson = Gson()
 
@@ -68,7 +81,7 @@ class TimetableSetupViewModel(application: Application) : AndroidViewModel(appli
     internal val jsonReview = _jsonReview.asStateFlow()
 
     val uiState: StateFlow<TimetableSetupUiState> = combine(
-        mappingRepo.allMappings,
+        db.subjectDao().observeHistorySubjects(),
         _currentDay,
         timetableRepo.getAllTimetableEntries(),
         subjectRepo.getAllSubjects(),
@@ -76,33 +89,27 @@ class TimetableSetupViewModel(application: Application) : AndroidViewModel(appli
         _isComplete,
         db.semesterDao().observeState()
     ) { params: Array<Any?> ->
-        val mappings = params[0] as List<com.vnrvjiet.attendancemonitor.data.local.entity.SubjectMappingEntity>
+        val historicalSubjects = (params[0] as List<SubjectEntity>).associateBy { it.id }
         val day = params[1] as Int
         val allEntries = params[2] as List<TimetableEntryEntity>
         val subjects = params[3] as List<SubjectEntity>
         val saving = params[4] as Boolean
         val complete = params[5] as Boolean
 
-        val mapped = mappings.map { SubjectDisplayModel(it.subjectCode, it.subjectName) }
-        val mappingMap = mappings.associate { it.subjectCode to it.subjectName }
-
+        val mapped = subjects.distinctSubjectCodes().sortedBy { it.subjectName }.map {
+            SubjectDisplayModel(it.subjectCode, it.subjectName)
+        }
+        val byId = subjects.associateBy { it.id }
         val dayEntries = allEntries.filter { it.dayOfWeek == day }
             .sortedBy { TimeUtils.parseTimeToMinutes(it.startTime) }
             .map { entry ->
-                var code: String? = null
-                val name = if (entry.subjectId != null) {
-                    val subject = subjects.find { it.id == entry.subjectId }
-                    if (subject != null) {
-                        code = subject.subjectCode
-                        mappingMap[subject.subjectCode] ?: subject.subjectName
-                    } else "Unknown Subject"
-                } else {
-                    entry.customName ?: "Unknown Event"
-                }
-                
-                TimetableItemModel(entry, name, code)
+                val subject = byId[entry.subjectId]
+                val needsCorrection = entry.subjectId != null && subject == null
+                val name = subject?.subjectName ?: historicalSubjects[entry.subjectId]?.subjectName
+                    ?: entry.customName ?: "Unknown subject"
+                TimetableItemModel(entry, name, subject?.subjectCode, needsCorrection)
             }
-        
+
         TimetableSetupUiState(
             mappedSubjects = mapped,
             currentDay = day,
@@ -123,97 +130,36 @@ class TimetableSetupViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun addEntry(startTime: String, endTime: String, subjectCode: String?, customName: String?, isAttendance: Boolean) {
-        val day = _currentDay.value
-        editActiveSemester {
-            if (subjectCode.isNullOrBlank() && customName.isNullOrBlank()) return@editActiveSemester
-            if (!subjectCode.isNullOrBlank() && !isCurrentSubject(subjectCode)) {
-                _importError.value = "Choose a subject from the active semester."
-                return@editActiveSemester
-            }
-            
-            val entries = db.timetableDao().getAllTimetableEntriesList()
-            TimetableTimes.validationError(startTime, endTime, day, entries)?.let {
-                _importError.value = it
-                return@editActiveSemester
-            }
-
-            var subjectIdToSave: Long? = null
-            
-            if (!subjectCode.isNullOrBlank()) {
-                val subjects = subjectRepo.getAllSubjects().first()
-                var subject = subjects.find { it.subjectCode == subjectCode }
-                
-                if (subject == null) {
-                    val newSubject = SubjectEntity(
-                        subjectCode = subjectCode,
-                        subjectName = subjectCode,
-                        facultyName = "",
-                        roomNumber = "",
-                        color = 0xFF2196F3.toInt(),
-                        isAttendanceSubject = true
-                    )
-                    subjectRepo.insertSubject(newSubject)
-                    subject = subjectRepo.getAllSubjects().first().find { it.subjectCode == subjectCode }
-                }
-                subjectIdToSave = subject?.id
-            }
-
-            val entry = TimetableEntryEntity(
-                dayOfWeek = day,
-                startTime = startTime,
-                endTime = endTime,
-                subjectId = subjectIdToSave,
-                customName = if (subjectIdToSave == null) customName else null,
-                isAttendanceTracked = isAttendance
-            )
-            timetableRepo.insertTimetableEntry(entry)
-        }
+        saveEntry(null, _currentDay.value, startTime, endTime, subjectCode, customName, isAttendance)
     }
 
     fun updateEntry(entryId: Long, startTime: String, endTime: String, subjectCode: String?, customName: String?, isAttendance: Boolean) {
-        editActiveSemester {
-            if (subjectCode.isNullOrBlank() && customName.isNullOrBlank()) return@editActiveSemester
-            if (!subjectCode.isNullOrBlank() && !isCurrentSubject(subjectCode)) {
-                _importError.value = "Choose a subject from the active semester."
-                return@editActiveSemester
-            }
-            
-            val entries = db.timetableDao().getAllTimetableEntriesList()
-            val existing = entries.find { it.id == entryId } ?: return@editActiveSemester
-            TimetableTimes.validationError(startTime, endTime, existing.dayOfWeek, entries, entryId)?.let {
-                _importError.value = it
-                return@editActiveSemester
-            }
+        saveEntry(entryId, _currentDay.value, startTime, endTime, subjectCode, customName, isAttendance)
+    }
 
-            var subjectIdToSave: Long? = null
-            
-            if (!subjectCode.isNullOrBlank()) {
-                val subjects = subjectRepo.getAllSubjects().first()
-                var subject = subjects.find { it.subjectCode == subjectCode }
-                
-                if (subject == null) {
-                    val newSubject = SubjectEntity(
-                        subjectCode = subjectCode,
-                        subjectName = subjectCode,
-                        facultyName = "",
-                        roomNumber = "",
-                        color = 0xFF2196F3.toInt(),
-                        isAttendanceSubject = true
-                    )
-                    subjectRepo.insertSubject(newSubject)
-                    subject = subjectRepo.getAllSubjects().first().find { it.subjectCode == subjectCode }
-                }
-                subjectIdToSave = subject?.id
-            }
-
-            timetableRepo.updateTimetableEntry(existing.copy(
-                startTime = startTime,
-                endTime = endTime,
-                subjectId = subjectIdToSave,
-                customName = if (subjectIdToSave == null) customName else null,
-                isAttendanceTracked = isAttendance
-            ))
+    private fun saveEntry(id: Long?, selectedDay: Int, start: String, end: String,
+        code: String?, event: String?, tracked: Boolean) = editActiveSemester {
+        val entries = db.timetableDao().getAllTimetableEntriesList()
+        val existing = id?.let { entryId -> entries.find { it.id == entryId } }
+        if (id != null && existing == null) return@editActiveSemester
+        val catalogue = db.subjectDao().getCatalogue()
+        val linked = catalogue.find { it.id == existing?.subjectId && it.subjectCode == code }
+        val subject = linked ?: catalogue.distinctSubjectCodes().find { it.subjectCode == code }
+        if ((code != null && subject == null) || (subject == null && event.isNullOrBlank())) {
+            _importError.value = "Choose a subject from the active semester or enter a schedule-only event."
+            return@editActiveSemester
         }
+        val day = existing?.dayOfWeek ?: selectedDay
+        TimetableTimes.validationError(start, end, day, entries, id)?.let {
+            _importError.value = it
+            return@editActiveSemester
+        }
+        val entry = TimetableEntryEntity(
+            id = id ?: 0, dayOfWeek = day, startTime = start, endTime = end, subjectId = subject?.id,
+            customName = event?.takeIf { subject == null }, isAttendanceTracked = tracked && subject?.isAttendanceSubject == true
+        )
+        if (existing == null) timetableRepo.insertTimetableEntry(entry)
+        else timetableRepo.editPeriod(existing, entry)
     }
 
     fun deleteEntry(entryId: Long, expectedGeneration: Long) {
@@ -275,11 +221,10 @@ class TimetableSetupViewModel(application: Application) : AndroidViewModel(appli
                 _importError.value = "Failed to parse timetable JSON."
                 return@editActiveSemester
             }
-            if (review.unusualPeriods.isNotEmpty()) {
-                _jsonReview.value = review
-            } else {
-                importPortableTimetable(review.entries, review.mappings)
-            }
+            val checked = reviewSubjects(review)
+            if (checked.unusualPeriods.isNotEmpty() || checked.newCodes.isNotEmpty() || checked.blockedCodes.isNotEmpty()) {
+                _jsonReview.value = checked
+            } else importPortableTimetable(checked)
         }
     }
 
@@ -291,85 +236,56 @@ class TimetableSetupViewModel(application: Application) : AndroidViewModel(appli
         val review = _jsonReview.value ?: return
         dismissJsonReview()
         editActiveSemester(review.semesterGeneration) {
-            importPortableTimetable(review.entries, review.mappings)
+            val current = reviewSubjects(review)
+            if (current.blockedCodes.isNotEmpty() || !review.newCodes.containsAll(current.newCodes)) {
+                _jsonReview.value = current
+                return@editActiveSemester
+            }
+            importPortableTimetable(current)
         }
     }
 
-    private suspend fun importPortableTimetable(
-        timetable: List<PortableTimetableEntry>,
-        mappings: List<SubjectMappingEntity>
-    ) {
+    private suspend fun reviewSubjects(review: JsonTimetableReview): JsonTimetableReview {
+        mappingRepo.reconcile()
+        val known = db.subjectDao().getCatalogue().map { it.subjectCode }.toSet()
+        return review.withCatalogue(known, db.eduPrimeAttendanceDao().getAllAttendanceList().isNotEmpty())
+    }
+
+    private suspend fun importPortableTimetable(review: JsonTimetableReview) {
+        val timetable = review.entries
         if (timetable.isEmpty()) {
             _importError.value = "Timetable JSON contains no entries."
             return
         }
-
-        for (entry in timetable) {
-            if (TimetableTimes.validationError(entry.startTime, entry.endTime, entry.dayOfWeek, emptyList()) != null) {
-                _importError.value = "The timetable contains an invalid time range."
-                return
-            }
-            if (entry.subjectCode.isNotBlank() && !entry.subjectCode.equals("UNKNOWN", ignoreCase = true) &&
-                !isCurrentSubject(entry.subjectCode)) {
-                _importError.value = "This timetable contains subjects outside the active semester."
-                return
-            }
+        if (timetable.any {
+                it.dayOfWeek !in 1..6 ||
+                    TimetableTimes.validationError(it.startTime, it.endTime, it.dayOfWeek, emptyList()) != null
+            }) {
+            _importError.value = "The timetable contains an invalid day or time range."
+            return
         }
-        val activeMappings = mappings.filter { isCurrentSubject(it.subjectCode) }
-        if (activeMappings.isNotEmpty()) mappingRepo.saveMappings(activeMappings)
-
-        val existingSubjects = subjectRepo.getAllSubjects().first().toMutableList()
-        val existingEntries = timetableRepo.getAllTimetableEntries().first()
-        val newEntities = mutableListOf<TimetableEntryEntity>()
-
-        for (pt in timetable) {
-            // Duplicate Check
-            if (existingEntries.any { it.dayOfWeek == pt.dayOfWeek && it.startTime == pt.startTime && it.endTime == pt.endTime }) {
-                continue // Skip overlapping entries additively
-            }
-
-            var subjectId: Long? = null
-            var customName: String? = null
-            var isTracked = pt.isAttendanceTracked ?: true
-
-            if (pt.subjectCode.equals("UNKNOWN", ignoreCase = true) || pt.subjectCode.isEmpty()) {
-                // Schedule-only entry mapping fallback from JSON
-                customName = pt.subjectName.ifEmpty { "Event" }
-                isTracked = false
-            } else {
-                // Find or implicitly create Subject
-                var subject = existingSubjects.find { it.subjectCode == pt.subjectCode }
-                if (subject == null) {
-                    val newSubject = SubjectEntity(
-                        subjectCode = pt.subjectCode,
-                        subjectName = pt.subjectName,
-                        facultyName = "",
-                        roomNumber = "",
-                        color = 0xFF2196F3.toInt(),
-                        isAttendanceSubject = true
-                    )
-                    subjectId = subjectRepo.insertSubject(newSubject)
-                    existingSubjects.add(newSubject.copy(id = subjectId))
-                } else {
-                    subjectId = subject.id
+        val catalogue = db.subjectDao().getCatalogue().distinctSubjectCodes().associateBy { it.subjectCode }.toMutableMap()
+        val entries = db.timetableDao().getAllTimetableEntriesList()
+        val newEntries = mutableListOf<TimetableEntryEntity>()
+        val suppliedNames = review.mappings.associate { it.subjectCode to it.subjectName }
+        for (period in timetable) {
+            if ((entries + newEntries).any { it.dayOfWeek == period.dayOfWeek &&
+                    TimetableTimes.parse(it.startTime) == TimetableTimes.parse(period.startTime) &&
+                    TimetableTimes.parse(it.endTime) == TimetableTimes.parse(period.endTime) }) continue
+            val code = period.associatedCode()
+            val subject = code?.let {
+                catalogue.getOrPut(it) {
+                    check(it in review.newCodes)
+                    val name = suppliedNames[it]?.takeIf(String::isNotBlank) ?: period.subjectName.ifBlank { it }
+                    val new = SubjectMappingRepository.newSubject(it, name)
+                    new.copy(id = db.subjectDao().insertSubject(new))
                 }
             }
-
-            newEntities.add(
-                TimetableEntryEntity(
-                    dayOfWeek = pt.dayOfWeek,
-                    startTime = pt.startTime,
-                    endTime = pt.endTime,
-                    subjectId = subjectId,
-                    customName = customName,
-                    isAttendanceTracked = isTracked
-                )
-            )
+            newEntries.add(TimetableEntryEntity(dayOfWeek = period.dayOfWeek, startTime = period.startTime, endTime = period.endTime,
+                subjectId = subject?.id, customName = period.subjectName.ifBlank { "Event" }.takeIf { subject == null },
+                isAttendanceTracked = subject?.isAttendanceSubject == true && period.isAttendanceTracked != false))
         }
-        
-        if (newEntities.isNotEmpty()) {
-            timetableRepo.insertTimetableEntries(newEntities)
-        }
+        timetableRepo.insertTimetableEntries(newEntries)
     }
 
     private fun editActiveSemester(expectedGeneration: Long = uiState.value.semesterGeneration, block: suspend () -> Unit) {
@@ -388,13 +304,6 @@ class TimetableSetupViewModel(application: Application) : AndroidViewModel(appli
                 _importError.value = "Unable to save the timetable changes."
             }
         }
-    }
-
-    private suspend fun isCurrentSubject(code: String): Boolean {
-        if ((db.semesterDao().getState()?.generation ?: 0L) == 0L) return true
-        val portalCodes = db.eduPrimeAttendanceDao().getAllAttendanceList().map { it.subjectCode }.toSet()
-        return if (portalCodes.isNotEmpty()) code in portalCodes
-        else db.subjectDao().getAllSubjectsList().any { it.subjectCode == code && it.isAttendanceSubject }
     }
 
     fun completeSetup() {

@@ -36,7 +36,11 @@ Pharos solves the problem of unreliable attendance tracking by bridging the gap 
 * Compare the two subject lists before choosing **Start New Semester**. Use **Review Later** if EduPrime is still changing its data. The existing semester stays active, and the same proposal can be reopened from **System Sync**.
 * Starting a new semester archives the prior timetable, subject names and codes, verification snapshots, and cumulative totals. Previous attendance records remain in **History**. Dashboard, Statistics, and Leave Forecast switch to the new semester. Set up its timetable manually, with screenshot review, or by importing JSON. Existing credentials and preferences are retained.
 
-### Timetable Setup
+### Subject Names and Timetable Setup
+
+* Open **Timetable Setup → Subjects** to name or rename an active subject. Pharos matches the EduPrime code and updates the name in the timetable, Dashboard, Statistics, Leave Forecast, and screenshot review. Existing period times and attendance associations stay linked. Sync preserves confirmed names.
+* The selector lists current subjects once per code, including current non-attendance subjects. If a saved period still points to an obsolete or archived subject, tap **Choose an active subject** and correct that period. When its subject changes, any recorded attendance stays with the original subject in History.
+* JSON import uses current subject codes and preserves their saved names. Unknown codes in a synced semester need a corrected file. An offline timetable can add new codes after explicit review.
 * The start and end pickers retain the hour wheel and AM/PM. Minutes default to **00** and **40**. Use **Edit Minutes** for **00–59**. A selected custom minute stays available when returning to common minutes.
 * Manual subjects and events that start before **09:00 AM** or after **06:00 PM** require confirmation. Screenshot review flags affected periods, and JSON import presents one review for the batch. Imported times are kept as supplied.
 * A new period starts at the latest valid end time on the selected day in the active semester, including schedule-only events. It defaults to one hour. Empty days start at **09:00 AM**. If an hour would cross midnight, choose a valid end time or adjust the start. Editing a period keeps its saved times.
@@ -57,7 +61,7 @@ The instrumentation suite includes the supplied college timetable PNG and render
 *   **Offline-First**: All data is stored locally in a Room database and is fully accessible without an internet connection.
 *   **Data Preservation**: Explicit database migration strategy ensures that app updates never result in data loss.
 *   **Credential Protection**: Login credentials are encrypted using the Android Keystore and protected by biometric authentication.
-*   **Backup & Restore**: Export a JSON backup containing active and archived semesters, timetable associations, schedule-only periods, and attendance history. Version 3 restores the full record graph. Versions 1 and 2 remain importable, but their omitted fields cannot be recovered. Existing active data is archived before a restore replaces the active semester. Keep exported files private.
+*   **Backup & Restore**: Export a JSON backup containing active and archived semesters, timetable associations, schedule-only periods, and attendance history. Version 3 restores the full record graph. Versions 1 and 2 remain importable, but their omitted fields cannot be recovered. Existing active data is archived before a restore replaces the active semester. Exports omit EduPrime login details, and restores preserve the destination's sign-in settings. Android system backup and device transfer exclude the local secure preferences file. Keep exported files private.
 
 ### Update System
 *   **GitHub Releases**: Uses official GitHub repository (Charan-Guduru/Pharos) as the authoritative update source.
@@ -139,16 +143,9 @@ The APK will be generated at: `app/build/outputs/apk/debug/app-debug.apk`
 
 ## Version History
 
-### Unreleased Development Notes
+### v1.1.0 (planned)
 
-*   **Phase A.1**: Unified sync coordination, corrected the automatic sync timestamp, and protected cached attendance against invalid portal responses.
-*   **Phase A.2**: Added background network validation, bounded retries, actionable deduplicated alerts, and privacy-safe `PharosSync` diagnostics.
-*   **Phase A.3**: Added local-calendar rollover and an independent daily comparison baseline, with recovery from the last valid cache.
-*   **Phase B**: Added confirmed semester transitions, preserved historical attendance, isolated the active timetable and statistics, and added semester-aware backup version 3. Room schema 9 keeps existing subjects and timetable IDs, and the upgrade path from schema 7 copies and checks attendance before replacing the old tables.
-*   **Phase D**: Added common-minute selection with full-minute editing, unusual-start confirmation and import review, and next-period defaults based on the active timetable.
-*   **Phase D hotfix**: Restored period removal with confirmation and history preservation, including periods replaced by **Copy Mon**.
-*   **Phase C**: Added per-period selections to multi-date Leave Forecast, transactional whole-day Absent and Holiday actions with conflict review, and separate recorded reasons, remarks and verification in History.
-*   **Screenshot timetable import**: Reconstructed clock columns and merged cells on-device, added semester-scoped abbreviation mapping and focused review, and made timetable import atomic with history-safe replacement.
+See [the changelog](CHANGELOG.md) for the feature changes and known limitations.
 
 *   **v1.0.8**: Added detailed attendance verification history and resolved `PRESENT` false-verification edge cases.
 *   **v1.0.7**: Calendar UI polish, Sunday-first ordering, and refined multi-date UX.
@@ -160,10 +157,25 @@ The APK will be generated at: `app/build/outputs/apk/debug/app-debug.apk`
 *   **v1.0.1**: Critical verification correctness fix (Snapshot-Anchored Delta).
 
 ## Current Status
-*   **Current source version**: `1.0.10` (`versionCode = 10`) in `app/build.gradle.kts`. About displays the version from that build configuration.
-*   **Release versioning**: Update the Gradle version name and increment the version code together when preparing a release candidate. The updater reads GitHub release metadata and recognizes a numeric version code in parentheses in the release title or tag. This development phase does not publish an update or change release metadata.
-*   The bundled `app/release/output-metadata.json` describes an older `1.0.7` artifact and is not the current source version.
-*   **Major Capabilities**: Full sync, Leave Forecast V2, In-place Updates, Verification Engine.
+The source targets v1.1.0 (version code 11). About displays the Gradle version. The application ID is `com.vnrvjiet.attendancemonitor`, Room remains at schema 9, and JSON backups use format v3. The existing APK and metadata in `app/release/` belong to v1.0.10.
+
+The updater reads GitHub release metadata. An explicit version code in parentheses takes precedence. Older releases without that code use numeric tag comparison. Android verifies signing compatibility during installation.
+
+## Local release verification
+
+Build and check both variants with `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease`. Target only an authorized emulator when installing the test APK and running AndroidJUnitRunner. The debug APK is for testing. A distributable upgrade requires the same signing certificate as the published release and an in-place install check.
+
+### Physical-device acceptance
+
+Use a spare authorized device with a valid published v1.0.10 installation and a test EduPrime account. Keep a private backup before testing.
+
+1. Install the signed candidate over v1.0.10 without clearing data. Open About and confirm v1.1.0. Check sign-in, settings, timetable, History, and notifications.
+2. Confirm cached attendance opens offline. Cross local midnight offline, open Sync Status, and verify that the old comparison is cleared. Reconnect and run manual sync. Check that startup and background synchronization respect freshness, recover from failures, and use the normal hourly schedule.
+3. Use a test semester transition to review and archive prior data. Rename an active subject, correct an obsolete period link, and verify the old attendance in History. Delete a period with attendance and test Copy Mon on a day with existing records.
+4. Scan the reference timetable and verify six days, seven clock columns, 32 entries, and six Lunch periods at 01:00–01:40 PM. Review an ambiguous subject, save an abbreviation, and confirm its reuse within the same semester. Check that JSON flags obsolete codes.
+5. Forecast a whole day and a single lab. Mark a day absent or holiday, check protected records, then verify that History keeps the reason and remarks separate from verification.
+6. Export and restore a backup on a test installation. Check archived and current records, inspect the export for omitted login details, and sign in again if needed.
+7. Exercise the updater against an approved test release. Test an interrupted download, cancel the installer once, then install the compatible candidate in place.
 
 ---
 *Pharos is maintained as a living project. Documentation is updated with every implementation task.*

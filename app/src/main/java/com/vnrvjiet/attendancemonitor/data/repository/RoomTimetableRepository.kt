@@ -23,7 +23,16 @@ class RoomTimetableRepository(private val database: AppDatabase) {
 
     suspend fun insertTimetableEntry(entry: TimetableEntryEntity): Long = timetableDao.insertActiveEntry(entry)
     suspend fun insertTimetableEntries(entries: List<TimetableEntryEntity>) = timetableDao.insertActiveEntries(entries)
-    suspend fun updateTimetableEntry(entry: TimetableEntryEntity) = timetableDao.updateActiveEntry(entry.id, entry.startTime, entry.endTime, entry.subjectId, entry.customName, entry.isAttendanceTracked)
+    internal suspend fun editPeriod(existing: TimetableEntryEntity, entry: TimetableEntryEntity) {
+        if (existing.subjectId != entry.subjectId &&
+            timetableDao.hasAttendanceHistory(existing.id)) {
+            removeActiveEntries(listOf(existing))
+            check(timetableDao.insertActiveEntry(entry.copy(id = 0)) != 0L)
+        } else {
+            timetableDao.updateActiveEntry(entry.id, entry.startTime, entry.endTime,
+                entry.subjectId, entry.customName, entry.isAttendanceTracked)
+        }
+    }
     internal suspend fun removePeriod(id: Long, expectedGeneration: Long): Boolean = changeSchedule(expectedGeneration) {
         val entry = timetableDao.getAllTimetableEntriesList().find { it.id == id } ?: return@changeSchedule false
         removeActiveEntries(listOf(entry))
@@ -33,8 +42,11 @@ class RoomTimetableRepository(private val database: AppDatabase) {
     internal suspend fun copyMonday(day: Int, expectedGeneration: Long): Boolean = changeSchedule(expectedGeneration) {
         if (day !in 2..6) return@changeSchedule false
         val active = timetableDao.getAllTimetableEntriesList()
+        val monday = active.filter { it.dayOfWeek == 1 }
+        val eligible = database.subjectDao().getCatalogue().map { it.id }.toSet()
+        if (monday.any { it.subjectId != null && it.subjectId !in eligible }) return@changeSchedule false
         removeActiveEntries(active.filter { it.dayOfWeek == day })
-        timetableDao.insertActiveEntries(active.filter { it.dayOfWeek == 1 }.map {
+        timetableDao.insertActiveEntries(monday.map {
             it.copy(id = 0, dayOfWeek = day)
         })
         true
@@ -60,7 +72,7 @@ class RoomTimetableRepository(private val database: AppDatabase) {
         entries: List<TimetableEntryEntity>, generation: Long
     ): ScreenshotSchedulePlan? {
         if (entries.isEmpty()) return null
-        val subjects = database.subjectDao().getAllSubjectsList().associateBy { it.id }
+        val subjects = database.subjectDao().getCatalogue().associateBy { it.id }
         if (entries.any { entry ->
                 val subject = subjects[entry.subjectId]
                 entry.dayOfWeek !in 1..6 || entry.id != 0L || entry.archiveId != null || interval(entry) == null ||
@@ -115,8 +127,10 @@ class RoomTimetableRepository(private val database: AppDatabase) {
             )).also { removalArchiveId = it }
             val archivedSubjectId = entry.subjectId?.let { subjectId ->
                 archivedSubjects.getOrPut(subjectId) {
-                    val original = checkNotNull(subjects.getActiveSubject(subjectId))
-                    val name = mappings.getBySubjectCode(original.subjectCode)?.subjectName ?: original.subjectName
+                    val original = checkNotNull(subjects.getSubject(subjectId))
+                    val name = if (original.archiveId == null) {
+                        mappings.getBySubjectCode(original.subjectCode)?.subjectName ?: original.subjectName
+                    } else original.subjectName
                     subjects.insertSubject(original.copy(id = 0, subjectName = name, archiveId = archiveId))
                 }
             }

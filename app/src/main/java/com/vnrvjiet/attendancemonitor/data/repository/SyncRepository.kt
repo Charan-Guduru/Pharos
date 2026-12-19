@@ -211,7 +211,9 @@ class SyncRepository(
                 snapshotDao.updateSnapshot(verificationBaseline)
             }
             attendanceDao.syncAttendance(entities)
-            semesters?.refreshPortalNames(incoming, previous, timestamp)
+            database?.let {
+                SubjectMappingRepository(it).reconcile(previous.associate { row -> row.subjectCode to row.subjectName })
+            }
             semesters?.recordActivePortalId(incoming.semesterId)
             val mappedCodes = mappingDao.getAllMappingsList().map { it.subjectCode }.toSet()
             hasMissingMappings = remoteRecords.any { it.subjectCode !in mappedCodes }

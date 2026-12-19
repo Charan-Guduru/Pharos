@@ -126,7 +126,8 @@ fun AppNavigation() {
                 onComplete = { 
                     navController.safePopBackStack(Screen.Dashboard.route, false) 
                 },
-                onBack = if (canPop) { { navController.safePopBackStack() } } else null
+                onBack = if (canPop) { { navController.safePopBackStack() } } else null,
+                onManageSubjects = { navController.safeNavigate(Screen.SemesterSetup.route) }
             )
         }
         composable(Screen.Settings.route) {

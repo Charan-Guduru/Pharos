@@ -43,6 +43,7 @@ import com.vnrvjiet.attendancemonitor.ui.components.WheelTimePickerDialog
 fun TimetableSetupScreen(
     onComplete: () -> Unit,
     onBack: (() -> Unit)? = null,
+    onManageSubjects: (() -> Unit)? = null,
     viewModel: TimetableSetupViewModel = viewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -137,17 +138,24 @@ fun TimetableSetupScreen(
     jsonReview?.let { review ->
         AlertDialog(
             onDismissRequest = viewModel::dismissJsonReview,
-            title = { Text("Review Timetable Times") },
+            title = { Text("Review Timetable Import") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("These periods start outside the usual college hours. Import their times as written?")
+                    if (review.blockedCodes.isNotEmpty()) Text(
+                        "These codes are outside the active semester: ${review.blockedCodes.sorted().joinToString()}. Correct the file before importing.",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    if (review.newCodes.isNotEmpty()) Text(
+                        "Create these subjects in the offline timetable: ${review.newCodes.sorted().joinToString()}."
+                    )
                     review.unusualPeriods.forEach { period ->
                         val day = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat").getOrNull(period.dayOfWeek - 1)
                         Text(listOfNotNull(day, period.subjectName, "${period.startTime} – ${period.endTime}").joinToString(" · "))
                     }
                 }
             },
-            confirmButton = { Button(onClick = viewModel::confirmJsonImport) { Text("Import") } },
+            confirmButton = { Button(onClick = viewModel::confirmJsonImport, enabled = review.blockedCodes.isEmpty()) { Text("Import") } },
             dismissButton = { TextButton(onClick = viewModel::dismissJsonReview) { Text("Cancel") } }
         )
     }
@@ -170,6 +178,7 @@ fun TimetableSetupScreen(
                     }
                 },
                 actions = {
+                    onManageSubjects?.let { TextButton(onClick = it) { Text("Subjects") } }
                     TextButton(onClick = { viewModel.completeSetup() }) {
                         Text("Finish", fontWeight = FontWeight.Bold)
                     }
@@ -362,6 +371,11 @@ fun PeriodItem(item: TimetableItemModel, onClick: () -> Unit, onDelete: () -> Un
                     maxLines = 2,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                 )
+                if (item.needsSubjectCorrection) Text(
+                    "Choose an active subject",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.labelMedium
+                )
             }
             IconButton(onClick = onDelete, enabled = deleteEnabled) {
                 Icon(
@@ -403,7 +417,9 @@ fun AddPeriodDialog(
     val periodDefaults = remember { TimetableTimes.defaults(initialEntry, selectedDay, dayEntries) }
     var startTime by remember { mutableStateOf(periodDefaults.start) }
     var endTime by remember { mutableStateOf(periodDefaults.end) }
-    var selectedSubjectCode by remember { mutableStateOf(initialSubjectCode ?: subjects.firstOrNull()?.code ?: "") }
+    var selectedSubjectCode by remember {
+        mutableStateOf(initialSubjectCode ?: subjects.firstOrNull()?.code.orEmpty().takeIf { initialEntry == null }.orEmpty())
+    }
     var customEventName by remember { mutableStateOf(initialEntry?.customName ?: "") }
     var isAttendanceTracked by remember { mutableStateOf(initialEntry?.isAttendanceTracked ?: true) }
     
@@ -553,6 +569,9 @@ fun AddPeriodDialog(
                 } else null
                 guidance?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
 
+                if (initialEntry?.subjectId != null && (!isSubjectPeriod || selectedSubjectCode != initialSubjectCode)) {
+                    Text("Changing the subject keeps any recorded attendance under its original subject in History.")
+                }
                 if (isSubjectPeriod) {
                     ExposedDropdownMenuBox(
                         expanded = expanded,
@@ -581,7 +600,7 @@ fun AddPeriodDialog(
                         }
                     }
                     if (selectedSubjectCode.isEmpty()) {
-                        OutlinedTextField(value = selectedSubjectCode, onValueChange = { selectedSubjectCode = it }, label = { Text("Subject Code") }, modifier = Modifier.fillMaxWidth())
+                        Text(if (subjects.isEmpty()) "Sync EduPrime or choose a schedule-only event." else "Choose an active subject.")
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = isAttendanceTracked, onCheckedChange = { isAttendanceTracked = it })
@@ -599,7 +618,7 @@ fun AddPeriodDialog(
             }
         },
         confirmButton = {
-            val canSave = if (isSubjectPeriod) selectedSubjectCode.isNotBlank() else customEventName.isNotBlank()
+            val canSave = if (isSubjectPeriod) subjects.any { it.code == selectedSubjectCode } else customEventName.isNotBlank()
             Button(
                 enabled = canSave,
                 onClick = { savePeriod() }

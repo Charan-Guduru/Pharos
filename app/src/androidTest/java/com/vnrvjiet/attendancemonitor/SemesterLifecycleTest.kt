@@ -111,6 +111,70 @@ class SemesterLifecycleTest {
     }
 
     @Test
+    fun versionOneRestoresAttendanceAndDoesNotImportLoginDetails() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val settings = SettingsRepository(context.getSharedPreferences("pharos_v1_${System.nanoTime()}", 0))
+        try {
+            val json = """
+                {"version":1,"createdAt":1,"subjectMappings":[],
+                "settings":{"theme":"System","username":"fixture-user","dob":"fixture-dob"},
+                "subjects":[{"id":7,"subjectCode":"OLD","subjectName":"Old","facultyName":"","roomNumber":"",
+                "color":0,"isAttendanceSubject":true}],
+                "timetable":[{"id":5,"dayOfWeek":1,"startTime":"10:00 AM","endTime":"11:00 AM","subjectId":7}],
+                "attendanceHistory":[{"id":3,"date":1,"timetableEntryId":5,"status":"PRESENT",
+                "syncStatus":"PENDING","remarks":"Legacy remark","lastModified":2}]}
+            """.trimIndent()
+            val backup = BackupRepository(db, settings)
+            backup.restoreFromJson(json).getOrThrow()
+            assertTrue(db.timetableDao().getAllTimetableEntriesList().single().isAttendanceTracked)
+            assertEquals("Legacy remark", db.attendanceDao().getAllRecordsList().single().remarks)
+            assertEquals("", settings.getUsername())
+            assertEquals("", settings.getDob())
+
+            settings.saveCredentials("fixture-user", "fixture-password", "fixture-dob")
+            val exported = backup.createBackupJson()
+            assertFalse(exported.contains("fixture-user"))
+            assertFalse(exported.contains("fixture-password"))
+            assertFalse(exported.contains("fixture-dob"))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun malformedAndAmbiguousBackupsLeaveSemesterAndRecordsIntact() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val settings = SettingsRepository(context.getSharedPreferences("pharos_invalid_${System.nanoTime()}", 0))
+        try {
+            seed(db)
+            val backup = BackupRepository(db, settings)
+            val original = com.google.gson.JsonParser.parseString(backup.createBackupJson()).asJsonObject
+            val malformed = original.deepCopy().apply { addProperty("version", 3.1) }
+            val ambiguous = original.deepCopy().apply {
+                val history = getAsJsonArray("attendanceHistory")
+                history.add(history[0].deepCopy())
+            }
+            val ambiguousPortable = """
+                {"version":2,"createdAt":1,"subjectMappings":[],"settings":{"theme":"System"},
+                "portableTimetable":[
+                    {"dayOfWeek":1,"startTime":"10:00 AM","endTime":"11:00 AM","subjectCode":"A","subjectName":"A"},
+                    {"dayOfWeek":1,"startTime":"10:00 AM","endTime":"12:00 PM","subjectCode":"A","subjectName":"A"}],
+                "portableAttendanceHistory":[{"date":1,"dayOfWeek":1,"startTime":"10:00 AM","subjectCode":"A",
+                    "status":"PRESENT","syncStatus":"PENDING","lastModified":2}]}
+            """.trimIndent()
+            assertTrue(backup.restoreFromJson(malformed.toString()).isFailure)
+            assertTrue(backup.restoreFromJson(ambiguous.toString()).isFailure)
+            assertTrue(backup.restoreFromJson(ambiguousPortable).isFailure)
+            assertEquals("OLD", db.eduPrimeAttendanceDao().getAllAttendanceList().single().subjectCode)
+            assertEquals("Portal evidence", db.attendanceDao().getAllRecordsList().single().verificationMessage)
+            assertEquals(2, db.timetableDao().getAllTimetableEntriesList().size)
+            assertTrue(db.semesterDao().getArchives().isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun confirmationWaitsForSynchronizationBoundary() = runBlocking {
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
         val releaseSync = CompletableDeferred<Unit>()
